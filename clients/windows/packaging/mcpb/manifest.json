@@ -4,8 +4,8 @@
   "name": "freefall-claude",
   "display_name": "Freefall para Claude",
   "version": "@VERSION@",
-  "description": "O Claude enxerga a tela e testa ações pelo Freefall. Esta versão roda só no modo Teste: não clica nem digita.",
-  "long_description": "Extensão do Claude Desktop feita a partir do Freefall (walidboulanouar/freefall, licença MIT). Traz dentro dela o cliente Windows e o cérebro do Freefall com um Python próprio, então não depende do Freefall instalado. Nesta versão (Fase 1) o servidor trabalha sozinho e só aceita o modo Teste (dry-run): mostra o que faria e nunca clica nem digita.",
+  "description": "O Claude enxerga e opera o computador pelo Freefall: um app em segundo plano ou a tela inteira, só nos modos que você liberar.",
+  "long_description": "Extensão do Claude Desktop feita a partir do Freefall (walidboulanouar/freefall, licença MIT). O Claude planeja cada passo nesta conversa; o Freefall captura a tela, lê botões e campos e executa cliques e teclas, passando antes pelo seu portão de segurança. Não usa chave de API nem outro provedor: o cérebro do Freefall roda aqui sem modelo. Por padrão só o modo Teste funciona (mostra o que faria e não mexe em nada). Os modos Segundo plano e Mouse real dependem das chaves abaixo, que só você muda. Esc duas vezes para tudo; para voltar, você confirma numa janela do Windows. Versão de prévia: o cliente Windows do Freefall ainda está sendo provado em máquinas reais.",
   "author": { "name": "Jair Moreira", "url": "https://github.com/moreirajair190-ui" },
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/moreirajair190-ui/freefall" },
@@ -15,19 +15,42 @@
     "entry_point": "server/index.js",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/server/index.js"]
+      "args": ["${__dirname}/server/index.js"],
+      "env": {
+        "FREEFALL_DESKTOP_ALLOW_ACTIONS": "${user_config.allow_actions}",
+        "FREEFALL_DESKTOP_ALLOW_DRIVE": "${user_config.allow_drive}",
+        "FREEFALL_DESKTOP_CONFIRMATIONS": "${user_config.confirmations}"
+      }
+    }
+  },
+  "user_config": {
+    "allow_actions": {
+      "type": "boolean",
+      "title": "Permitir ações reais",
+      "description": "Modo Segundo plano: o Claude age dentro de um app por vez, sem mexer no seu mouse. Desligado, tudo fica no modo Teste.",
+      "default": false
+    },
+    "allow_drive": {
+      "type": "boolean",
+      "title": "Permitir mouse e teclado reais",
+      "description": "Modo Mouse real: o Claude usa o mouse e o teclado de verdade, na tela inteira (área de trabalho, barra de tarefas, troca entre apps). Mexer no mouse ou no teclado pausa; Esc duas vezes para tudo.",
+      "default": false
+    },
+    "confirmations": {
+      "type": "boolean",
+      "title": "Confirmações",
+      "description": "Pergunta numa janela do Windows antes de enviar, apagar, pagar ou digitar sem saber onde. Sem resposta em 55 segundos, vale Não. Recomendado deixar ligado.",
+      "default": true
     }
   },
   "tools": [
-    { "name": "freefall_observe", "description": "Captura a tela e devolve a imagem." },
-    { "name": "freefall_act", "description": "Testa linhas de comando; nesta versão só no modo Teste, sem clicar." },
-    { "name": "freefall_run_task", "description": "Planejador interno do Freefall (precisa de chave própria; não usado aqui)." },
-    { "name": "freefall_task_status", "description": "Estado de uma tarefa." },
-    { "name": "freefall_tasks", "description": "Lista tarefas." },
-    { "name": "freefall_point", "description": "Passo de mouse pela faixa Dexter (não usado aqui)." },
-    { "name": "freefall_decide", "description": "Decisões pelo decisor local." },
-    { "name": "freefall_stop", "description": "Para o que estiver em andamento." },
-    { "name": "freefall_set_mode", "description": "Troca o modo; nesta versão só existe o modo Teste." }
+    { "name": "freefall_status", "description": "Estado do cliente, escopo, modo e o que as chaves permitem." },
+    { "name": "freefall_look", "description": "Lista de elementos do app em foco e, quando preciso, a imagem da tela." },
+    { "name": "freefall_apps", "description": "Janelas abertas e apps instalados." },
+    { "name": "freefall_target", "description": "Escolhe o app (ou a tela inteira) e o modo; abre o app se preciso." },
+    { "name": "freefall_act", "description": "Executa linhas de comando pelo portão de segurança." },
+    { "name": "freefall_stop", "description": "Cancela, solta teclas e botões e volta ao modo Teste." },
+    { "name": "freefall_selftest", "description": "Diagnostica a instalação neste PC com o app de teste." }
   ],
   "compatibility": { "platforms": ["win32"], "runtimes": { "node": ">=18.0.0" } }
 }

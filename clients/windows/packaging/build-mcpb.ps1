@@ -8,17 +8,18 @@
   2. The extension folder: manifest.json (version filled in), server\index.js,
      icon.png, LICENSE and runtime\ (the stage folder), plus the test app
      (freefall-fixture.exe) next to the client for freefall_selftest.
-  3. A check: the extension is started as Claude Desktop starts it and must
-     answer over MCP and refuse every mode but dry-run (mcpb\check_mcpb.py).
+  3. A check: the extension is started as Claude Desktop starts it, with the
+     default switches, and must answer over MCP with its seven tools and
+     refuse every mode but dry-run (mcpb\check_mcpb.py).
   4. mcpb pack (pinned @anthropic-ai/mcpb) validates the manifest and writes
      out\freefall-claude-<version>.mcpb.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.1.0
+  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.3.0-alpha
 #>
 param(
   [string] $HostPython = "python",
-  [ValidatePattern('^\d+\.\d+\.\d+$')] [string] $Version = "0.1.0",
+  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.3.0-alpha",
   [string] $McpbVersion = "2.1.2"
 )
 
