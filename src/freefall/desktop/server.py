@@ -33,6 +33,8 @@ VERSION = "0.3.0-alpha"
 SETTLE_S = 2.0
 SETTLE_FRAMES = 2
 MAX_LINES = 40
+# How many of the client's latest output lines freefall_status shows.
+STATUS_LINES = 30
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 CHANGES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -141,6 +143,9 @@ class Desktop:
             halted=self.sup.halted,
             last_error=self.sup.last_error,
             log=self.log_path,
+            # The client's latest lines (takeovers, refusals, confirmations):
+            # Claude Desktop keeps the log file where Explorer cannot see it.
+            client_log=list(self.sup.output)[-STATUS_LINES:] + [f"stderr: {e}" for e in list(self.sup.errors)[-5:]],
         )
 
     async def look(self, image: ImageChoice = "auto") -> list:

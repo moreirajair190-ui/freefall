@@ -116,6 +116,7 @@ def test_look_starts_the_client_in_dry_run_and_shows_the_full_screen(tmp_path):
             assert info["size"] == [128, 96]
             status = await d.status()
             assert status["client"] == "running" and status["mode"] == "dry-run"
+            assert any(line.startswith("staying:") for line in status["client_log"]), status["client_log"]
             assert status["allowed_modes"] == ["dry-run", "background", "drive"]
 
     asyncio.run(run())
