@@ -30,6 +30,9 @@ HALTED_MESSAGE = (
     "stopped by the user (parado pelo usuário): Esc was pressed twice. Nothing runs until the user "
     "approves resuming in the Windows dialog."
 )
+# How long a new app-scope client may take to send its first element table.
+# An app without a readable tree just has none: the look shows a picture.
+TABLE_WAIT_S = 3.0
 RESUME_QUESTION = "Freefall para Claude: o Claude pediu para voltar a controlar o computador. Permitir?"
 
 
@@ -215,6 +218,10 @@ class Supervisor:
         while loop.time() < end:
             s = self.session()
             if s is not None and s.ring.newest() is not None:
+                if scope.app:
+                    # The client reads the app's elements right after its first
+                    # frame; a look before they arrive would show none.
+                    await self._first_table(s, loop.time() + TABLE_WAIT_S)
                 return s
             if proc.returncode is not None:
                 break
@@ -229,6 +236,12 @@ class Supervisor:
             self.proc = None
         self.scope = None
         raise ClientFailed(self.last_error)
+
+    @staticmethod
+    async def _first_table(s, until: float) -> None:
+        loop = asyncio.get_running_loop()
+        while s.elements.received == 0 and loop.time() < until:
+            await asyncio.sleep(0.02)
 
     async def _stop_locked(self) -> None:
         proc = self.proc

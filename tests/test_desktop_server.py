@@ -52,7 +52,7 @@ def images(content) -> int:
 
 
 @asynccontextmanager
-async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, approve=False, **sup_kw):
+async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, approve=False, table_ms=0, **sup_kw):
     """A brain on a loopback port, a supervisor and the tools, like
     `freefall desktop` builds them, with the fake client."""
     env = dict(os.environ)
@@ -62,6 +62,7 @@ async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, app
     env["FAKE_CLIENT_RECORD"] = str(tmp_path / "record.txt")
     if approve:
         env["FAKE_CLIENT_CONFIRM"] = "approve"
+    env["FAKE_CLIENT_TABLE_MS"] = str(table_ms)
     cfg = Config(provider="fake:demo", decider="local", stt="off")
     cfg.confirmations = settings.confirmations
     hub = Hub(cfg)
@@ -133,6 +134,20 @@ def test_an_app_scope_lists_elements_and_acts_by_element(tmp_path):
             assert "not_run" not in info and images(out) == 0
             # Ask for the picture when wanted.
             assert images(await d.look(image=True)) == 1
+
+    asyncio.run(run())
+
+
+def test_the_first_look_waits_for_a_late_element_table(tmp_path):
+    """Seen on the CI runners: the first look after the client started came
+    before its first table, so the app showed no elements and #N lines failed."""
+
+    async def run():
+        async with desktop(tmp_path, table_ms=600) as d:
+            info = text_of(await d.target("FixtureApp", "background"))
+            assert info["elements"] == 3, info
+            out = text_of(await d.act(['type #1 "x"']))
+            assert not line_failed(out["results"][0]), out
 
     asyncio.run(run())
 

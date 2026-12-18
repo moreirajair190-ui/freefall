@@ -9,6 +9,7 @@ FAKE_CLIENT_ELEMENTS  JSON list of elements sent with every frame (with --privat
 FAKE_CLIENT_CONFIRM   "approve" to approve confirmations (default: deny, as a headless client)
 FAKE_CLIENT_ESC       a path: when that file exists, act as if Esc was pressed twice
 FAKE_CLIENT_RECORD    a path: every command line received is appended there
+FAKE_CLIENT_TABLE_MS  delay the first element table this long (a slow machine)
 """
 
 import asyncio
@@ -80,6 +81,7 @@ async def main(a):
     approve = os.environ.get("FAKE_CLIENT_CONFIRM") == "approve"
     esc = os.environ.get("FAKE_CLIENT_ESC")
     record = os.environ.get("FAKE_CLIENT_RECORD")
+    late_ms = int(os.environ.get("FAKE_CLIENT_TABLE_MS", "0"))
     t0 = time.monotonic()
     ids = 0
 
@@ -115,7 +117,10 @@ async def main(a):
             await ws.send(HEADER.pack(1, ts, seq) + jpeg(colors[seq % 2]))
             await send(ws, "media.frame.meta", seq=seq, width=W, height=H, display=1, scale=1.0, captured=ts)
             if a["private"] and elements:
-                await send(ws, "ax.elements", table="t1", frame_seq=seq, frame=[W, H], elements=elements)
+                table = dict(table="t1", frame_seq=seq, frame=[W, H], elements=elements)
+                if seq == 1 and late_ms:
+                    await asyncio.sleep(late_ms / 1000)
+                await send(ws, "ax.elements", **table)
 
         await frame()
         print(READY, flush=True)
