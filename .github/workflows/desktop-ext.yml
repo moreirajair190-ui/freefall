@@ -60,9 +60,17 @@ jobs:
         shell: bash
         env:
           FREEFALL_WINDOWS_E2E: "1"
+        # One process per test, as ci.yml does: the Windows backends are built
+        # once per process (building them twice in one is not supported).
         run: |
           export FREEFALL_PYTHON="$(python -c 'import sys; print(sys.executable)')"
-          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --nocapture --test-threads=1
+          e2e() { cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          tests=$(e2e --list --format terse | sed -n 's/: test$//p')
+          [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
+          for t in $tests; do
+            echo "== $t"
+            e2e --exact "$t" --test-threads=1 --nocapture
+          done
 
   mcpb:
     name: mcpb (windows)
@@ -82,7 +90,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the extension
         shell: pwsh
-        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.1.0
+        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.3.0-alpha
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-claude-mcpb
