@@ -10,6 +10,9 @@ FAKE_CLIENT_CONFIRM   "approve" to approve confirmations (default: deny, as a he
 FAKE_CLIENT_ESC       a path: when that file exists, act as if Esc was pressed twice
 FAKE_CLIENT_RECORD    a path: every command line received is appended there
 FAKE_CLIENT_TABLE_MS  delay the first element table this long (a slow machine)
+
+Like the Rust client, it proves FREEFALL_OWNER_TOKEN when FREEFALL_OWNER_BRAIN
+names the brain it connects to.
 """
 
 import asyncio
@@ -24,6 +27,9 @@ from PIL import Image
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+import secrets
+
+from freefall.server import OWNER_APP_ROLE, owner_proof
 from freefall.server.session import HEADER
 
 W, H = 128, 96
@@ -101,6 +107,13 @@ async def main(a):
         )
         if a["private"]:
             create["target_app"] = a["private"]
+        if a["mode"] == "drive":
+            create["drive_consent"] = True
+        token = os.environ.get("FREEFALL_OWNER_TOKEN")
+        if token and os.environ.get("FREEFALL_OWNER_BRAIN") == a["brain"]:
+            nonce = secrets.token_hex(32)
+            create["owner_nonce"] = nonce
+            create["owner_proof"] = owner_proof(token, OWNER_APP_ROLE, nonce)
         await send(ws, "session.create", **create)
         while True:
             event = json.loads(await ws.recv())

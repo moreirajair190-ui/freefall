@@ -140,6 +140,66 @@ impl RawWindow {
     }
 }
 
+/// One window for `freefall-windows --list-windows` (Freefall for Claude
+/// Desktop): what Claude may name in `freefall_target`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    /// The program file without folder or `.exe`: the name `--private` takes.
+    pub exe: String,
+    pub title: String,
+    pub pid: u32,
+    pub minimized: bool,
+    /// Runs as administrator: no input from this client reaches it.
+    pub elevated: bool,
+}
+
+/// The most windows `--list-windows` reports.
+pub const MAX_LISTED: usize = 60;
+
+/// The program file a path names, without folder or `.exe`.
+pub fn exe_stem(image_path: &str) -> &str {
+    let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+    match file.len().checked_sub(4) {
+        Some(cut) if file.is_char_boundary(cut) && file[cut..].eq_ignore_ascii_case(".exe") => &file[..cut],
+        _ => file,
+    }
+}
+
+/// The app windows a person sees on the taskbar, topmost first: visible,
+/// on this virtual desktop, not tool windows or the shell's own, with a
+/// title, on screen or minimized. A Store app's frame is named after the app
+/// inside it (`owner`); a window whose program cannot be read is left out.
+pub fn listed(
+    raws: &[RawWindow],
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+    elevated: &dyn Fn(u32) -> bool,
+) -> Vec<Listed> {
+    raws.iter()
+        .filter(|w| w.visible && !w.cloaked && !w.tool && !is_shell_window(&w.class))
+        .filter(|w| w.iconic || w.on_screen())
+        .filter_map(|w| {
+            let t = title(w.hwnd);
+            if t.trim().is_empty() {
+                return None;
+            }
+            let (pid, _) = owner(w);
+            let path = image(pid)?;
+            if is_frame_host_image(&path) {
+                return None; // a Store frame whose app is not running: nothing to bind
+            }
+            Some(Listed {
+                exe: exe_stem(&path).to_string(),
+                title: t,
+                pid,
+                minimized: w.iconic,
+                elevated: elevated(pid),
+            })
+        })
+        .take(MAX_LISTED)
+        .collect()
+}
+
 /// Visible windows (not cloaked, not minimized) with their owning app
 /// instance; windows whose process start time cannot be read are left out
 /// (they can never match a binding). Order kept: topmost first.
@@ -356,6 +416,64 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn exe_stems_are_what_private_takes() {
+        assert_eq!(exe_stem(r"C:\Windows\System32\notepad.exe"), "notepad");
+        assert_eq!(exe_stem(r"C:\Apps\CalculatorApp.EXE"), "CalculatorApp");
+        assert_eq!(exe_stem("/usr/bin/tool"), "tool");
+        assert_eq!(exe_stem("é.exe"), "é");
+        assert_eq!(exe_stem("exe"), "exe");
+    }
+
+    #[test]
+    fn the_window_list_names_apps_as_a_person_sees_them() {
+        // Store frames: Notepad and Calculator inside, one frame whose app is
+        // suspended, one look-alike frame from another program.
+        let mut raws = store_desktop();
+        let mut tool = raw(20, 70, [0, 0, 50, 50]);
+        tool.tool = true;
+        let mut taskbar = raw(21, 71, [0, 0, 1920, 40]);
+        taskbar.class = "Shell_TrayWnd".into();
+        let mut minimized = raw(22, 72, [0, 0, 0, 0]);
+        minimized.iconic = true;
+        let mut hidden = raw(23, 72, [0, 0, 100, 100]);
+        hidden.visible = false;
+        let mut cloaked = raw(24, 72, [0, 0, 100, 100]);
+        cloaked.cloaked = true;
+        let admin = raw(25, 73, [0, 0, 800, 600]);
+        let untitled = raw(26, 72, [0, 0, 800, 600]);
+        let unreadable = raw(27, 99, [0, 0, 800, 600]);
+        raws.extend([tool, taskbar, minimized, hidden, cloaked, admin, untitled, unreadable]);
+        let image = |pid: u32| match pid {
+            70..=72 => Some(r"C:\Program Files\App\app.exe".to_string()),
+            73 => Some(r"C:\Windows\System32\mmc.exe".to_string()),
+            _ => store_image(pid),
+        };
+        let title = |h: isize| match h {
+            1 => "Sem título - Bloco de Notas".to_string(),
+            2 => "Calculadora".to_string(),
+            26 => String::new(),
+            _ => format!("window {h}"),
+        };
+        let elevated = |pid: u32| pid == 73;
+        let got = listed(&raws, &image, &title, &elevated);
+        let names: Vec<(&str, &str, bool, bool)> = got
+            .iter()
+            .map(|w| (w.exe.as_str(), w.title.as_str(), w.minimized, w.elevated))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Notepad", "Sem título - Bloco de Notas", false, false),
+                ("CalculatorApp", "Calculadora", false, false),
+                ("lookalike", "window 4", false, false),
+                ("app", "window 22", true, false),
+                ("mmc", "window 25", false, true),
+            ]
+        );
+        assert_eq!(got[0].pid, 42, "the Store app's own process, not the frame host");
     }
 
     #[test]

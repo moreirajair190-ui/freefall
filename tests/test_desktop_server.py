@@ -21,7 +21,7 @@ from websockets.asyncio.server import serve as listen
 
 from freefall.config import Config
 from freefall.desktop.apps_win import Apps
-from freefall.desktop.server import Desktop, line_failed
+from freefall.desktop.server import Desktop, line_failed, pick_fixture_elements
 from freefall.desktop.settings import Settings
 from freefall.desktop.supervisor import Supervisor
 from freefall.server import Hub
@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FAKE_CLIENT = [sys.executable, str(ROOT / "tests" / "desktop_fake_client.py")]
 ELEMENTS = [FIELD, SEARCH, SEND]
 ALL_ON = Settings(allow_actions=True, allow_drive=True, confirmations=True)
+TOKEN = "t" * 64
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +66,7 @@ async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, app
     env["FAKE_CLIENT_TABLE_MS"] = str(table_ms)
     cfg = Config(provider="fake:demo", decider="local", stt="off")
     cfg.confirmations = settings.confirmations
-    hub = Hub(cfg)
+    hub = Hub(cfg, owner_token=TOKEN)
     resumes = sup_kw.pop("resumes", [])
 
     async def confirm_resume():
@@ -78,6 +79,7 @@ async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, app
         frame_ms=sup_kw.pop("frame_ms", 100),
         env=env,
         confirm_resume=confirm_resume,
+        owner_token=TOKEN,
         log=lambda line: None,
         **sup_kw,
     )
@@ -236,6 +238,37 @@ def test_modes_above_the_users_switches_are_refused(tmp_path):
     asyncio.run(run())
 
 
+def test_drive_acts_on_the_full_screen_with_the_users_consent(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            info = text_of(await d.target(None, "drive"))
+            assert info["mode"] == "drive" and info["target"] is None
+            out = text_of(await d.act(["click 10 10", "press ctrl+s"]))
+            assert not any(line_failed(r) for r in out["results"]), out
+            assert recorded(tmp_path) == ["click 10 10", "press ctrl+s"]
+            assert "--drive-consent" in d.sup.args(d.sup.scope)
+
+    asyncio.run(run())
+
+
+def test_the_brain_serves_only_its_own_client(tmp_path):
+    """Another program on the computer cannot open a session on this brain."""
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    async def run():
+        async with desktop(tmp_path) as d:
+            await d.look()
+            async with connect(d.sup.brain_url) as ws:
+                await ws.send(json.dumps(dict(type="session.create", data=dict(mode="drive", drive_consent=True))))
+                with pytest.raises(ConnectionClosed) as closed:
+                    await asyncio.wait_for(ws.recv(), 3)
+                assert "serves only the app that started it" in str(closed.value)
+            assert len(d.sup.hub.sessions) == 1
+
+    asyncio.run(run())
+
+
 def test_switching_scope_restarts_the_client(tmp_path):
     async def run():
         async with desktop(tmp_path) as d:
@@ -317,6 +350,76 @@ def test_selftest_reports_capture(tmp_path):
         async with desktop(tmp_path) as d:
             report = await d.selftest()
             assert report["result"] == "ok" and report["capture"]["ok"]
+            assert report["test_app"].startswith("not packaged")
+            assert not d.sup.running, "the self-test leaves nothing running"
+
+    asyncio.run(run())
+
+
+def test_the_fixture_elements_are_found_by_role_and_label():
+    lines = [
+        '#1 text "Name" @46,26',
+        '#2 field "Name" @250,25',
+        '#3 text "Password" @46,66',
+        '#4 button "Press me" @170,127',
+    ]
+    assert pick_fixture_elements(lines) == (2, 4)
+    assert pick_fixture_elements(['#1 button "Other" @1,1']) == (None, None)
+    assert pick_fixture_elements([]) == (None, None)
+
+
+FIXTURE_ELEMENTS = [
+    dict(n=1, role="text", title="Name", x=4, y=10, w=30, h=16),
+    dict(n=2, role="field", title="Name", x=40, y=10, w=80, h=16),
+    dict(n=3, role="button", title="Press me", x=40, y=60, w=40, h=16),
+]
+
+
+def fake_fixture(tmp_path, pressed: bool) -> str:
+    """A stand-in for freefall-fixture: says ready, then (if `pressed`)
+    reports the press the self-test asks for."""
+    script = tmp_path / "fixture.py"
+    script.write_text(
+        "import sys, time\n"
+        "print('ready pid=1', flush=True)\n"
+        + ("time.sleep(1); print('pressed name=freefall-selftest', flush=True)\n" if pressed else "")
+        + "time.sleep(30)\n"
+    )
+    launcher = tmp_path / ("fixture.cmd" if sys.platform == "win32" else "fixture")
+    if sys.platform == "win32":
+        launcher.write_text(f'@"{sys.executable}" "{script}"\n')
+    else:
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}"\n')
+        launcher.chmod(0o755)
+    return str(launcher)
+
+
+@pytest.mark.parametrize("acting", [False, True])
+def test_selftest_with_the_test_app(tmp_path, acting):
+    settings = ALL_ON if acting else Settings()
+
+    async def run():
+        async with desktop(tmp_path, settings=settings, elements=FIXTURE_ELEMENTS) as d:
+            d.sup.fixture = lambda: fake_fixture(tmp_path, pressed=True)
+            report = await d.selftest()
+            app = report["test_app"]
+            assert report["result"] == "ok", report
+            assert app["elements"] == 3 and app["password_hidden"]
+            if acting:
+                assert app["input"] == "ok" and recorded(tmp_path) == ['type #2 "freefall-selftest"', "press #3"]
+            else:
+                assert "Permitir ações reais" in app["input"] and recorded(tmp_path) == []
+            assert not d.sup.running
+
+    asyncio.run(run())
+
+
+def test_selftest_fails_when_the_test_app_never_sees_the_input(tmp_path):
+    async def run():
+        async with desktop(tmp_path, elements=FIXTURE_ELEMENTS) as d:
+            d.sup.fixture = lambda: fake_fixture(tmp_path, pressed=False)
+            report = await d.selftest()
+            assert report["result"] == "failed" and "not seen" in report["test_app"]["input"]
 
     asyncio.run(run())
 

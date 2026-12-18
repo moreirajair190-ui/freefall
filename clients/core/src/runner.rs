@@ -3,13 +3,17 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
-//!                  [--stay [--frame-ms MS]]
+//!                  [--stay [--frame-ms MS]] [--confirm ask|deny] [--drive-consent]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation; `--confirm ask` puts
+//! each one to the user instead (on Windows, a Yes/No dialog that defaults to
+//! No). `--mode drive` needs `--drive-consent`: whoever starts the client
+//! (Freefall for Claude Desktop, from a switch only the user turns on) says
+//! the user agreed to real mouse and keyboard input.
 //!
 //! `--stay` keeps the session open with no request of its own: the client
 //! sends a frame every `--frame-ms` (400 by default) and runs what the brain
@@ -26,6 +30,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::{ConfirmPolicy, Confirmer};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -42,6 +47,10 @@ pub struct Args {
     pub yes: bool,
     /// `--stay`: keep the session open without a request (see the module docs).
     pub stay: Option<Stay>,
+    /// `--confirm ask|deny`.
+    pub confirm: ConfirmPolicy,
+    /// `--drive-consent`: the user agreed to Drive mode.
+    pub drive_consent: bool,
 }
 
 /// How a `--stay` client runs.
@@ -71,6 +80,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         stay: None,
+        confirm: ConfirmPolicy::Deny,
+        drive_consent: false,
     };
     let (mut stay, mut frame_ms, mut seconds_given) = (false, None, false);
     let mut it = args.iter();
@@ -86,6 +97,14 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
                 seconds_given = true;
             }
             "--stay" => stay = true,
+            "--confirm" => {
+                a.confirm = match value()?.as_str() {
+                    "ask" => ConfirmPolicy::Ask,
+                    "deny" => ConfirmPolicy::Deny,
+                    _ => return Err("confirm is ask or deny".into()),
+                }
+            }
+            "--drive-consent" => a.drive_consent = true,
             "--frame-ms" => {
                 let ms: u64 = value()?.parse().map_err(|_| "frame-ms must be a number")?;
                 if ms < MIN_FRAME_MS {
@@ -99,16 +118,19 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive needs the consent of whoever started this client (--drive-consent).
+    // TODO(drive): the drive fixes from the #55 review have still to run on
+    // a real Windows desktop: held keys left out of the modifier guard and
+    // released on Esc twice, takeover, a cut-short SendInput and exit
+    // (plan::Held, Input::release_all, Client's Drop); takeover firing while
+    // a batch runs (Client::poll_user before every command); drive points
+    // and keys refused outside the target in Private mode
+    // (keys::require_on_target). All are built and tested with fakes.
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode needs --drive-consent: the consent of whoever started this client".into());
+    }
+    if a.drive_consent && a.mode != Mode::Drive {
+        return Err("--drive-consent goes with --mode drive".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -132,7 +154,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay [--frame-ms MS]]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--stay [--frame-ms MS]] [--confirm ask|deny] [--drive-consent]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -217,6 +239,9 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Answers confirmations under `--confirm ask` (the Windows dialog).
+    /// None: nobody to ask, so the answer is no.
+    pub confirmer: Option<Confirmer>,
 }
 
 impl RunHooks {
@@ -228,6 +253,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            confirmer: None,
         }
     }
 }
@@ -265,6 +291,8 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.confirm = a.confirm;
+    cfg.drive_consent = a.drive_consent;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -286,6 +314,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirmer) = hooks.confirmer.take() {
+        c.set_confirmer(confirmer);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -857,6 +888,97 @@ mod tests {
     }
 
     #[test]
+    fn confirm_and_drive_consent_are_flags() {
+        use crate::safety::ConfirmPolicy;
+        let a = parse_args(&s(&[])).unwrap();
+        assert_eq!(
+            (a.confirm, a.drive_consent),
+            (ConfirmPolicy::Deny, false),
+            "deny and no drive by default"
+        );
+        assert_eq!(
+            parse_args(&s(&["--confirm", "ask"])).unwrap().confirm,
+            ConfirmPolicy::Ask
+        );
+        assert_eq!(
+            parse_args(&s(&["--confirm", "deny"])).unwrap().confirm,
+            ConfirmPolicy::Deny
+        );
+        assert!(
+            parse_args(&s(&["--confirm", "approve"])).is_err(),
+            "approving everything is never a flag"
+        );
+        assert!(
+            parse_args(&s(&["--mode", "drive"])).is_err(),
+            "drive still needs consent"
+        );
+        let a = parse_args(&s(&["--mode", "drive", "--drive-consent"])).unwrap();
+        assert_eq!((a.mode, a.drive_consent), (Mode::Drive, true));
+        assert!(
+            parse_args(&s(&["--drive-consent"]))
+                .unwrap_err()
+                .contains("--mode drive"),
+            "consent without drive is a mistake worth naming"
+        );
+    }
+
+    /// A client started with `confirm`, a confirmer that answers `answer`
+    /// (None: no confirmer), and one confirm.request from the brain: what
+    /// it replied, and what the confirmer was shown.
+    fn confirm_once(confirm: crate::safety::ConfirmPolicy, answer: Option<bool>) -> (bool, Vec<String>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        let (transport, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("test");
+        cfg.confirm = confirm;
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        if let Some(yes) = answer {
+            let log = asked.clone();
+            c.set_confirmer(Box::new(move |summary: &str| {
+                log.borrow_mut().push(summary.to_string());
+                yes
+            }));
+        }
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)); // session.create
+        let request = json!({"confirm_id": "k_1", "summary": "press shift+delete", "countdown_s": 60.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 2, &request))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        loop {
+            let Ok(Some(Incoming::Text(t))) = brain.recv(Duration::from_secs(1)) else {
+                panic!("no confirm.reply");
+            };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::CONFIRM_REPLY {
+                assert_eq!(v["data"]["confirm_id"], "k_1");
+                let asked = asked.borrow().clone();
+                return (v["data"]["approved"].as_bool().unwrap(), asked);
+            }
+        }
+    }
+
+    #[test]
+    fn ask_puts_the_brains_question_to_the_user() {
+        use crate::safety::ConfirmPolicy::{Ask, Deny};
+        assert_eq!(
+            confirm_once(Ask, Some(true)),
+            (true, vec!["press shift+delete".to_string()])
+        );
+        assert!(!confirm_once(Ask, Some(false)).0);
+        assert_eq!(confirm_once(Ask, None), (false, vec![]), "nobody to ask: no");
+        assert_eq!(confirm_once(Deny, Some(true)), (false, vec![]), "deny never asks");
+    }
+
+    #[test]
     fn stay_keeps_a_session_open_with_a_frame_interval_and_no_task() {
         let a = parse_args(&s(&["--fake", "--stay"])).unwrap();
         assert_eq!(
@@ -1019,7 +1141,10 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            parse_args(&s(&["--mode", "drive"])).is_err(),
+            "drive needs --drive-consent"
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

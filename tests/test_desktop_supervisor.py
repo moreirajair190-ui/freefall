@@ -44,16 +44,28 @@ def test_real_runs_accept_the_local_brain_and_never_ask_in_a_terminal():
         "--private",
         "notepad",
         "--yes",
+        "--confirm",
+        "ask",
     ]
 
 
 def test_full_screen_and_drive_and_confirmations():
-    argv = sup(client_confirms=True).args(Scope(None, "drive"))
+    argv = sup().args(Scope(None, "drive"))
     assert "--private" not in argv
     assert argv[-4:] == ["--yes", "--confirm", "ask", "--drive-consent"]
     assert "--drive-consent" not in sup().args(Scope(None, "dry-run"))
+    assert "--confirm" not in sup(client_confirms=False).args(Scope())
     fake = sup(fake=True, frame_ms=100).args(Scope("FixtureApp", "dry-run"))
-    assert fake[-1] == "--fake" and "--yes" not in fake and fake[fake.index("--frame-ms") + 1] == "100"
+    assert "--fake" in fake and "--yes" not in fake and fake[fake.index("--frame-ms") + 1] == "100"
+
+
+def test_the_owner_token_goes_to_the_client_environment_only():
+    s = sup(owner_token="k" * 64, env={"PATH": "/bin"})
+    env = s.child_env()
+    assert env["FREEFALL_OWNER_TOKEN"] == "k" * 64
+    assert env["FREEFALL_OWNER_BRAIN"] == s.brain_url and env["PATH"] == "/bin"
+    assert not any("k" * 64 in arg for arg in s.args(Scope(None, "drive"))), "never on the command line"
+    assert sup(env={"A": "1"}).child_env() == {"A": "1"}
 
 
 def test_no_arguments_before_the_brain_listens():
@@ -106,12 +118,12 @@ def test_the_resume_dialog_is_only_on_windows():
     assert asyncio.run(ask_with_client_dialog(["client"], RESUME_QUESTION)) is False
 
 
-def test_the_client_is_found_next_to_the_runtime(monkeypatch, tmp_path):
+def test_the_client_is_found_in_the_runtime(monkeypatch, tmp_path):
+    """build-mcpb.ps1: runtime/brain/python/python.exe and runtime/bin/."""
     monkeypatch.delenv("FREEFALL_DESKTOP_CLIENT", raising=False)
-    monkeypatch.setattr(sys, "executable", str(tmp_path / "runtime" / "python" / "python"))
-    found = client_path()[0]
-    assert found.endswith(("freefall-windows", "freefall-windows.exe"))
-    assert "runtime" in found and "bin" in found and ".." not in found
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "runtime" / "brain" / "python" / "python"))
+    name = "freefall-windows.exe" if sys.platform == "win32" else "freefall-windows"
+    assert client_path()[0] == str(tmp_path / "runtime" / "bin" / name)
     monkeypatch.setenv("FREEFALL_DESKTOP_CLIENT", "/x/client")
     assert client_path() == [os.path.normpath("/x/client")]
     assert client_path("/y/other")[0].endswith("other")

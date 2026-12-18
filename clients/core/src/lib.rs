@@ -21,4 +21,7 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 
+/// For the binaries' JSON helpers (`freefall-windows --list-windows`), so
+/// they need no JSON crate of their own.
+pub use serde_json;
 pub use session::{Client, ClientConfig};

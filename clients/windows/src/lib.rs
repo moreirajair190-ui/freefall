@@ -57,10 +57,104 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
+/// One-shot helpers for Freefall for Claude Desktop, run instead of a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Helper {
+    /// `--list-windows`: the app windows as JSON on stdout.
+    ListWindows,
+    /// `--dialog TEXT`: a Yes/No question; exit 0 for Yes, 1 for No (or no
+    /// answer within `DIALOG_TIMEOUT_MS`), 2 where there is no dialog.
+    Dialog(String),
+}
+
+/// A question unanswered this long is a No (the brain waits 60 s).
+pub const DIALOG_TIMEOUT_MS: u32 = 55_000;
+/// The longest question a dialog shows.
+pub const DIALOG_MAX_CHARS: usize = 600;
+
+/// `Some` when the arguments ask for a helper (alone: no other flags).
+pub fn helper(args: &[String]) -> Option<Result<Helper, String>> {
+    match args.first().map(String::as_str) {
+        Some("--list-windows") if args.len() == 1 => Some(Ok(Helper::ListWindows)),
+        Some("--list-windows") => Some(Err("--list-windows takes no other arguments".into())),
+        Some("--dialog") => Some(match args {
+            [_, text] if !text.trim().is_empty() => Ok(Helper::Dialog(dialog_text(text))),
+            _ => Err("--dialog takes one non-empty question".into()),
+        }),
+        _ => None,
+    }
+}
+
+/// The question as shown: at most `DIALOG_MAX_CHARS` characters.
+pub fn dialog_text(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= DIALOG_MAX_CHARS {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(DIALOG_MAX_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// What a confirmation dialog says for the brain's `summary`.
+pub fn confirm_text(summary: &str) -> String {
+    dialog_text(&format!(
+        "O Claude quer fazer isto no seu computador:\n\n{}\n\nPermitir? Sem resposta em {} segundos, a resposta é Não.",
+        summary.trim(),
+        DIALOG_TIMEOUT_MS / 1000
+    ))
+}
+
+/// The windows as `--list-windows` prints them.
+pub fn windows_json(windows: &[winlist::Listed]) -> String {
+    use freefall_client_core::serde_json::{Value, json};
+    let list: Vec<Value> = windows
+        .iter()
+        .map(|w| {
+            json!({"exe": w.exe, "title": w.title, "pid": w.pid,
+                   "minimized": w.minimized, "elevated": w.elevated})
+        })
+        .collect();
+    Value::Array(list).to_string()
+}
+
+fn run_helper(h: Helper) -> i32 {
+    #[cfg(windows)]
+    {
+        match h {
+            Helper::ListWindows => {
+                println!("{}", windows_json(&win::list_windows()));
+                0
+            }
+            Helper::Dialog(text) => {
+                if win::dialog::ask(&text, DIALOG_TIMEOUT_MS) {
+                    0
+                } else {
+                    1
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = h;
+        eprintln!("this helper runs on Windows only");
+        2
+    }
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match helper(&args) {
+        Some(Ok(h)) => return run_helper(h),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return 2;
+        }
+        None => {}
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -150,6 +244,10 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        // --confirm ask: a Yes/No dialog that defaults to No.
+        confirmer: Some(Box::new(|summary: &str| {
+            win::dialog::ask(&confirm_text(summary), DIALOG_TIMEOUT_MS)
+        })),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -161,6 +259,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        confirmer: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -168,6 +267,49 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helpers_run_alone() {
+        let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(helper(&v(&["--list-windows"])), Some(Ok(Helper::ListWindows)));
+        assert!(matches!(helper(&v(&["--list-windows", "--fake"])), Some(Err(_))));
+        assert_eq!(
+            helper(&v(&["--dialog", "Retomar?"])),
+            Some(Ok(Helper::Dialog("Retomar?".into())))
+        );
+        assert!(matches!(helper(&v(&["--dialog"])), Some(Err(_))));
+        assert!(matches!(helper(&v(&["--dialog", "  "])), Some(Err(_))));
+        assert!(matches!(helper(&v(&["--dialog", "a", "b"])), Some(Err(_))));
+        assert_eq!(helper(&v(&["--fake", "--stay"])), None, "a session, not a helper");
+        assert_eq!(helper(&v(&[])), None);
+    }
+
+    #[test]
+    fn dialog_text_is_bounded_and_names_the_timeout() {
+        let long = "x".repeat(2000);
+        let shown = dialog_text(&long);
+        assert_eq!(shown.chars().count(), DIALOG_MAX_CHARS);
+        assert!(shown.ends_with('…'));
+        let q = confirm_text("press #3 (button \"Send\")");
+        assert!(q.contains("press #3 (button \"Send\")") && q.contains("55 segundos") && q.contains("Não"));
+    }
+
+    #[test]
+    fn the_window_list_is_json_python_reads() {
+        let w = winlist::Listed {
+            exe: "notepad".into(),
+            title: "Sem título \"x\"".into(),
+            pid: 7,
+            minimized: false,
+            elevated: true,
+        };
+        let v: freefall_client_core::serde_json::Value =
+            freefall_client_core::serde_json::from_str(&windows_json(&[w])).unwrap();
+        assert_eq!(v[0]["exe"], "notepad");
+        assert_eq!(v[0]["title"], "Sem título \"x\"");
+        assert_eq!(v[0]["elevated"], true);
+        assert_eq!(windows_json(&[]), "[]");
+    }
 
     #[test]
     fn only_a_bare_launch_is_a_connection_check() {

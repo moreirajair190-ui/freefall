@@ -7,9 +7,10 @@ use std::ffi::c_void;
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
@@ -69,6 +70,36 @@ pub fn start_time(pid: u32) -> Option<u64> {
 pub fn memo_start_time() -> impl Fn(u32) -> Option<u64> {
     let seen = std::cell::RefCell::new(std::collections::HashMap::new());
     move |pid| *seen.borrow_mut().entry(pid).or_insert_with(|| start_time(pid))
+}
+
+/// Whether a process runs as administrator (elevated). A process whose
+/// token this unelevated client may not read counts as elevated: that is
+/// what an elevated process looks like from here, and no input reaches it
+/// either way.
+pub fn elevated(pid: u32) -> bool {
+    let Some(p) = open(pid) else {
+        return true;
+    };
+    let mut token = HANDLE::default();
+    // SAFETY: query access to the token of a process handle we own; the
+    // token handle is closed below.
+    if unsafe { OpenProcessToken(p.0, TOKEN_QUERY, &mut token) }.is_err() {
+        return true;
+    }
+    let token = Process(token); // closed on drop like a process handle
+    let mut info = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    // SAFETY: info is a TOKEN_ELEVATION and its size is passed.
+    let read = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some(&mut info as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    read.is_err() || info.TokenIsElevated != 0
 }
 
 /// Full image path of a process (for `--private NAME`).

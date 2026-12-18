@@ -18,7 +18,7 @@ use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Confirmer, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -144,6 +144,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Asks the user under `ConfirmPolicy::Ask`.
+    confirmer: Option<Confirmer>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +177,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -427,7 +430,17 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let asked = !self.stopped
+                    && match self.cfg.confirm {
+                        ConfirmPolicy::Approve => true,
+                        ConfirmPolicy::Deny => false,
+                        ConfirmPolicy::Ask => self.confirmer.as_mut().is_some_and(|ask| ask(&r.summary)),
+                    };
+                // Esc twice while the question was open wins over its yes.
+                if asked {
+                    self.poll_user()?;
+                }
+                let approved = asked && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -603,6 +616,11 @@ impl<T: Transport> Client<T> {
                 Vec::new()
             }
         }
+    }
+
+    /// Who answers confirmations under `ConfirmPolicy::Ask`.
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
     }
 
     /// The OS user-input monitor, polled between brain messages and before

@@ -63,6 +63,8 @@ def run(
         print(line, file=sys.stderr, flush=True)  # Claude Desktop keeps stderr in its MCP log
 
     # Imported only now: anything these print at import goes to the log.
+    import secrets
+
     import anyio
     from mcp.server.stdio import stdio_server
     from websockets.asyncio.server import serve as listen
@@ -79,9 +81,12 @@ def run(
     # command router only. Claude, in Claude Desktop, plans every step.
     cfg = load_config(None, {"provider": "fake:demo", "decider": "local", "stt": "off", "pointer": "off"})
     cfg.confirmations = settings.confirmations
-    hub = Hub(cfg)
+    # This brain serves only the client it starts (which proves the token),
+    # so no other program on the computer can open a session on it.
+    owner_token = secrets.token_hex(32)
+    hub = Hub(cfg, owner_token=owner_token)
     argv = client_path(client)
-    sup = Supervisor(hub, argv, fake=fake, frame_ms=frame_ms, idle_s=idle_s, log=say)
+    sup = Supervisor(hub, argv, fake=fake, frame_ms=frame_ms, idle_s=idle_s, log=say, owner_token=owner_token)
     desktop = Desktop(settings, sup, Apps(argv[-1]), log_path=str(log_path))
     say(
         f"freefall desktop {VERSION}: client {argv[-1]}, modes {settings.allowed_modes()}, "

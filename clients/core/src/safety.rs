@@ -126,13 +126,21 @@ impl InputArbiter {
     }
 }
 
-/// What a client without UI answers to `confirm.request`.
+/// What the client answers to `confirm.request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
+    /// A client without UI: every confirmation is refused.
     #[default]
     Deny,
+    /// Tests only: every confirmation is accepted.
     Approve,
+    /// The user answers each one (Windows: a Yes/No dialog that defaults to
+    /// No). Without a confirmer to ask, the answer is no.
+    Ask,
 }
+
+/// Puts the brain's summary to the user; true only for an explicit yes.
+pub type Confirmer = Box<dyn FnMut(&str) -> bool>;
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?
 /// Err is the `bad_command` reason sent back.

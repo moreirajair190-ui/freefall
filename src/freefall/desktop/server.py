@@ -36,6 +36,28 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldH
 CHANGES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
+# The test app (clients/windows/src/bin/fixture.rs).
+FIXTURE_NAME = "freefall-fixture"
+FIXTURE_SECRET = "fixture-secret-7f3a"
+SELFTEST_TEXT = "freefall-selftest"
+
+
+def pick_fixture_elements(lines: list[str]) -> tuple[int | None, int | None]:
+    """The fixture's Name field and its button, as element numbers, from
+    look's lines (`#2 field "Name" @...`, `#4 button "Press me" @...`)."""
+    field = button = None
+    for line in lines:
+        head = line.split(" ", 2)
+        if len(head) < 2 or not head[0].startswith("#") or not head[0][1:].isdigit():
+            continue
+        n, role = int(head[0][1:]), head[1]
+        if field is None and role in ("field", "textfield", "edit"):
+            field = n
+        if button is None and role == "button" and "Press me" in line:
+            button = n
+    return field, button
+
+
 def _wants_image(image: ImageChoice) -> bool | None:
     """True, False, or None for auto."""
     if isinstance(image, bool):
@@ -286,27 +308,87 @@ class Desktop:
         return dict(stopped=stopped, released=True, mode="dry-run", halted=self.sup.halted)
 
     async def selftest(self) -> dict:
-        """What can be checked from here: the client starts, a frame comes
-        back, elements are read for an app scope. The Windows-specific part
-        (the test app, input, keyboard hooks) arrives with the client's
-        --selftest (Phase 3)."""
+        """1. The full screen: the client starts and a frame comes back.
+        2. The test app packaged next to the client (Windows): its elements
+        are read, its password field is not listed, and, when the user's
+        "Permitir ações reais" switch is on, text typed by element reaches it
+        in background mode without the real mouse. Only the test app is
+        touched; it closes afterwards."""
         self.sup.touch()
         report: dict = dict(version=VERSION, client=self.sup.client[-1], windows=self.apps.on_windows)
         if self.sup.halted:
             report["result"] = "halted: Esc was pressed twice"
             return report
+        before = self.scope
+        failed = False
         try:
-            s = await self.sup.ensure(Scope(self.scope.app, "dry-run"))
+            s = await self.sup.ensure(Scope(None, "dry-run"))
             data = await s.call("look")
             report["capture"] = dict(ok=True, frame=data["seq"], size=[data["width"], data["height"]])
-            report["elements"] = len(data["elements"]) if data["target"] else "full screen: none expected"
-            report["result"] = "ok"
         except (ClientFailed, ValueError) as exc:
             report["capture"] = dict(ok=False, error=str(exc))
-            report["result"] = "failed"
-        finally:
-            self.scope = Scope(self.scope.app, "dry-run")
+            failed = True
+        fixture = self.sup.fixture()
+        if fixture is None:
+            report["test_app"] = "not packaged here: skipped"
+        elif not failed:
+            report["test_app"] = result = await self._selftest_fixture(fixture)
+            failed = result.get("ok") is False
+        self.scope = Scope(before.app, "dry-run")
+        await self.sup.stop_client()
+        report["result"] = "failed" if failed else "ok"
         return report
+
+    async def _selftest_fixture(self, fixture: str) -> dict:
+        out: dict = {}
+        proc = await asyncio.create_subprocess_exec(
+            fixture,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(10):
+                ready = (await proc.stdout.readline()).decode("utf-8", "replace").strip()
+            if not ready.startswith("ready"):
+                return dict(ok=False, error=f"the test app did not start: {ready or 'no output'}")
+            acting = "background" in self.settings.allowed_modes()
+            s = await self.sup.ensure(Scope(FIXTURE_NAME, "background" if acting else "dry-run"))
+            data = await s.call("look")
+            lines = data["elements"]
+            out["elements"] = len(lines)
+            out["password_hidden"] = not any(FIXTURE_SECRET in line for line in lines)
+            field, button = pick_fixture_elements(lines)
+            out["ok"] = bool(lines) and out["password_hidden"] and field is not None and button is not None
+            if not out["ok"]:
+                out["lines"] = lines[:12]
+                return out
+            if not acting:
+                out["input"] = 'skipped: "Permitir ações reais" is off'
+                return out
+            results = await s.call("act", lines=[f'type #{field} "{SELFTEST_TEXT}"', f"press #{button}"])
+            out["results"] = list(results)
+            pressed = None
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        line = (await proc.stdout.readline()).decode("utf-8", "replace").strip()
+                        if not line or line.startswith("pressed"):
+                            pressed = line or None
+                            break
+            except TimeoutError:
+                pass
+            out["input"] = (
+                "ok" if pressed == f"pressed name={SELFTEST_TEXT}" else f"not seen by the test app: {pressed}"
+            )
+            out["ok"] = out["input"] == "ok"
+            return out
+        except (ClientFailed, ValueError, TimeoutError) as exc:
+            return dict(out, ok=False, error=str(exc) or type(exc).__name__)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
 
 
 def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:

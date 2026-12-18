@@ -87,7 +87,8 @@ class Supervisor:
         frame_ms: int = 400,
         idle_s: float = 300.0,
         start_timeout: float = 20.0,
-        client_confirms: bool = False,
+        client_confirms: bool = True,
+        owner_token: str | None = None,
         confirm_resume: Callable[[], Awaitable[bool]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None] | None = None,
@@ -99,9 +100,13 @@ class Supervisor:
         self.frame_ms = frame_ms
         self.idle_s = idle_s
         self.start_timeout = start_timeout
-        # The client asks in a Windows dialog (`--confirm ask`, Phase 3)
-        # instead of denying every confirmation.
+        # The client asks in a Windows dialog (`--confirm ask`) instead of
+        # denying every confirmation.
         self.client_confirms = client_confirms
+        # The brain's owner token, given to our client only (environment,
+        # never argv): the client proves it, so this brain serves no other
+        # program, and only it may carry the user's Drive consent.
+        self.owner_token = owner_token
         self.confirm_resume = confirm_resume or (lambda: ask_with_client_dialog(self.client, RESUME_QUESTION))
         self.clock = clock
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
@@ -147,11 +152,27 @@ class Supervisor:
             # its switches; the screen only reaches this computer's brain,
             # which has no model and no key (docs/claude-desktop.md).
             argv.append("--yes")
-            if self.client_confirms:
-                argv += ["--confirm", "ask"]
-            if scope.mode == "drive":
-                argv.append("--drive-consent")
+        if self.client_confirms:
+            argv += ["--confirm", "ask"]
+        if scope.mode == "drive":
+            # Only reached when the user's "Permitir mouse e teclado reais"
+            # switch is on (Settings.refusal runs first).
+            argv.append("--drive-consent")
         return argv
+
+    def child_env(self) -> dict | None:
+        if self.owner_token is None:
+            return self.env
+        env = dict(os.environ if self.env is None else self.env)
+        env["FREEFALL_OWNER_TOKEN"] = self.owner_token
+        env["FREEFALL_OWNER_BRAIN"] = self.brain_url or ""
+        return env
+
+    def fixture(self) -> str | None:
+        """The test app next to the client (runtime/bin), if packaged."""
+        name = "freefall-fixture.exe" if sys.platform == "win32" else "freefall-fixture"
+        path = os.path.join(os.path.dirname(self.client[-1]), name)
+        return path if os.path.isfile(path) else None
 
     # --- life cycle ------------------------------------------------------
 
@@ -199,7 +220,7 @@ class Supervisor:
                 # Never inherited: this process's stdout is the MCP stream.
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self.env,
+                env=self.child_env(),
                 **_no_window(),
             )
         except OSError as exc:
@@ -305,11 +326,13 @@ def _no_window() -> dict:
 
 def client_path(explicit: str | None = None) -> list[str]:
     """The client to run: --client, else FREEFALL_DESKTOP_CLIENT, else the
-    binary next to the extension's runtime (runtime/bin/)."""
+    binary in the extension's runtime/bin."""
     path = explicit or os.environ.get("FREEFALL_DESKTOP_CLIENT")
     if not path:
         name = "freefall-windows.exe" if sys.platform == "win32" else "freefall-windows"
         here = os.path.dirname(sys.executable)
-        # runtime/python/python.exe -> runtime/bin/freefall-windows.exe
-        path = os.path.join(here, "..", "bin", name)
+        # runtime/brain/python/python.exe -> runtime/bin/freefall-windows.exe
+        # (the layout build-mcpb.ps1 makes); runtime/python/ as a fallback.
+        candidates = [os.path.join(here, "..", "..", "bin", name), os.path.join(here, "..", "bin", name)]
+        path = next((c for c in candidates if os.path.isfile(c)), candidates[0])
     return [os.path.normpath(path)]

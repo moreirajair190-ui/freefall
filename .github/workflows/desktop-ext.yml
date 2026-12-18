@@ -51,6 +51,18 @@ jobs:
       - name: Desktop tests
         shell: bash
         run: python -m pytest -p no:cacheprovider -q tests/test_desktop_session.py tests/test_desktop_apps.py tests/test_desktop_supervisor.py tests/test_desktop_server.py
+      # The Windows client against a real desktop session on the runner (UI
+      # Automation, capture, input into the test app). Informational: its
+      # result is noted in the plan, pass or fail; Phase 4 is the real check.
+      - name: Windows end to end (informational)
+        if: matrix.os == 'windows-latest'
+        continue-on-error: true
+        shell: bash
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        run: |
+          export FREEFALL_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --nocapture --test-threads=1
 
   mcpb:
     name: mcpb (windows)

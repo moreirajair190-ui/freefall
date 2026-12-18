@@ -3,6 +3,7 @@
 
 pub mod ax;
 pub mod capture;
+pub mod dialog;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
@@ -28,6 +29,12 @@ pub fn init() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The app windows for `--list-windows`, topmost first.
+pub fn list_windows() -> Vec<winlist::Listed> {
+    let image = |pid| probe::image_path(pid);
+    winlist::listed(&probe::raw_windows(), &image, &probe::title, &probe::elevated)
 }
 
 /// The app instance for `--private NAME`: the process of the topmost visible

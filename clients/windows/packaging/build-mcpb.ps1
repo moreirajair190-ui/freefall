@@ -6,7 +6,8 @@
   1. build-msi.ps1 -StageOnly: the client and the bundled brain (embeddable
      Python, hash-locked wheels), with all of its checks.
   2. The extension folder: manifest.json (version filled in), server\index.js,
-     icon.png, LICENSE and runtime\ (the stage folder).
+     icon.png, LICENSE and runtime\ (the stage folder), plus the test app
+     (freefall-fixture.exe) next to the client for freefall_selftest.
   3. A check: the extension is started as Claude Desktop starts it and must
      answer over MCP and refuse every mode but dry-run (mcpb\check_mcpb.py).
   4. mcpb pack (pinned @anthropic-ai/mcpb) validates the manifest and writes
@@ -45,6 +46,9 @@ Copy-Item -LiteralPath (Join-Path $Src "icon.png") -Destination $Ext
 Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination $Ext
 Copy-Item -LiteralPath (Join-Path $Stage "bin") -Destination (Join-Path $Ext "runtime") -Recurse
 Copy-Item -LiteralPath (Join-Path $Stage "brain") -Destination (Join-Path $Ext "runtime") -Recurse
+cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-fixture
+if ($LASTEXITCODE -ne 0) { throw "cargo build of the test app failed" }
+Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-fixture.exe") -Destination (Join-Path $Ext "runtime\bin")
 
 Write-Host "== check: start it as Claude Desktop does"
 & (Join-Path $Ext "runtime\brain\python\python.exe") -I -B (Join-Path $Src "check_mcpb.py") $Ext
