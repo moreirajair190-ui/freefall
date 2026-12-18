@@ -85,7 +85,10 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+/// How many frames' mappings a command may still name. A mapping is a few
+/// numbers, and a staying client sends a frame every 400 ms while the brain
+/// stamps a whole batch with the frame it began on: 160 covers a minute.
+const KEEP_FRAMES: usize = 160;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =

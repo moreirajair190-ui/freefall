@@ -967,6 +967,45 @@ mod tests {
     }
 
     #[test]
+    fn a_long_batch_still_maps_its_first_frame() {
+        // Seen on Windows (18/12/2026): a staying client sends a frame every
+        // 400 ms, and the brain stamps a whole batch with the frame it began
+        // on. With waits the batch outlived the kept frames (16, 6.4 s) and
+        // its last line failed with no_frame_mapping.
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        for _ in 0..60 {
+            c.capture_once().unwrap(); // 24 s of frames at 400 ms
+        }
+        let cmds = json!({"cmds": [{"cmd_id": "c_1", "line": "press return", "frame_seq": 1, "mode": "dry-run"}]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &cmds))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        loop {
+            let Ok(Some(msg)) = brain.recv(Duration::from_secs(1)) else {
+                panic!("no command results");
+            };
+            let Incoming::Text(t) = msg else { continue };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::COMMAND_RESULTS {
+                let r = &v["data"]["results"][0];
+                assert_eq!(r["ok"], true, "{r}");
+                return;
+            }
+        }
+    }
+
+    #[test]
     fn ask_puts_the_brains_question_to_the_user() {
         use crate::safety::ConfirmPolicy::{Ask, Deny};
         assert_eq!(

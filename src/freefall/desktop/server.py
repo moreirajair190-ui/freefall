@@ -28,8 +28,10 @@ Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
 VERSION = "0.3.0-alpha"
-# After an act: how long to wait for a frame that shows the result.
-SETTLE_S = 1.5
+# After an act: wait for the second frame after it (the first can predate
+# the app's repaint, as seen in Notepad on Windows), at most this long.
+SETTLE_S = 2.0
+SETTLE_FRAMES = 2
 MAX_LINES = 40
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -276,7 +278,7 @@ class Desktop:
             return self._error(str(Halted()), results=results, not_run=not_run)
         after = s.ring.newest()
         if after is not None:
-            await s.ring.wait_for(lambda f: f.seq > after.seq, timeout=SETTLE_S)
+            await s.ring.wait_for(lambda f: f.seq >= after.seq + SETTLE_FRAMES, timeout=SETTLE_S)
         wants = _wants_image(image)
         if wants is None and failed:
             wants = True  # something did not go as written: show the screen

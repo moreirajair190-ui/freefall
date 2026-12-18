@@ -28,6 +28,8 @@ How to work:
 - Coordinates are pixels of the last screenshot freefall_look or freefall_act returned (at most 1280 px on the long side, origin top-left). Never guess coordinates outside it.
 - Prefer, in this order: target the app, act by element (#N), use coordinates only when no element fits.
 - Send several lines in one freefall_act call when the result is predictable; stop after anything that changes the screen a lot (opening an app, a dialog, a page load) and look again.
+- To open an app, prefer freefall_target with its name: it opens the app for you. To reach the Start menu in drive, press ctrl+escape: some Start menus ignore the Windows key when Freefall presses it.
+- In drive, Claude Desktop's own window may cover the taskbar and other apps: look before clicking near the edges.
 - Shortcuts use ctrl. cmd (also called win) is the Windows key: press it alone, never in a shortcut. Use app menus by keyboard (the item's shortcut, or alt then the arrow keys and return).
 - In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt".
 - A line that comes back "not confirmed", "denied" or "stopped by the user" (parado pelo usuário): do not retry it or work around it. Tell the user in the conversation what happened and wait.
