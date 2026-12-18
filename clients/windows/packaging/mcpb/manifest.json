@@ -1,0 +1,33 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-v0.3.schema.json",
+  "manifest_version": "0.3",
+  "name": "freefall-claude",
+  "display_name": "Freefall para Claude",
+  "version": "@VERSION@",
+  "description": "O Claude enxerga a tela e testa ações pelo Freefall. Esta versão roda só no modo Teste: não clica nem digita.",
+  "long_description": "Extensão do Claude Desktop feita a partir do Freefall (walidboulanouar/freefall, licença MIT). Traz dentro dela o cliente Windows e o cérebro do Freefall com um Python próprio, então não depende do Freefall instalado. Nesta versão (Fase 1) o servidor trabalha sozinho e só aceita o modo Teste (dry-run): mostra o que faria e nunca clica nem digita.",
+  "author": { "name": "Jair Moreira", "url": "https://github.com/moreirajair190-ui" },
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/moreirajair190-ui/freefall" },
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"]
+    }
+  },
+  "tools": [
+    { "name": "freefall_observe", "description": "Captura a tela e devolve a imagem." },
+    { "name": "freefall_act", "description": "Testa linhas de comando; nesta versão só no modo Teste, sem clicar." },
+    { "name": "freefall_run_task", "description": "Planejador interno do Freefall (precisa de chave própria; não usado aqui)." },
+    { "name": "freefall_task_status", "description": "Estado de uma tarefa." },
+    { "name": "freefall_tasks", "description": "Lista tarefas." },
+    { "name": "freefall_point", "description": "Passo de mouse pela faixa Dexter (não usado aqui)." },
+    { "name": "freefall_decide", "description": "Decisões pelo decisor local." },
+    { "name": "freefall_stop", "description": "Para o que estiver em andamento." },
+    { "name": "freefall_set_mode", "description": "Troca o modo; nesta versão só existe o modo Teste." }
+  ],
+  "compatibility": { "platforms": ["win32"], "runtimes": { "node": ">=18.0.0" } }
+}

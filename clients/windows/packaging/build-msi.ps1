@@ -34,7 +34,10 @@ param(
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.3.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  # Stop after step 3 with the stage folder (client + bundled brain) built:
+  # build-mcpb.ps1 packs that folder into a Claude Desktop extension.
+  [switch] $StageOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -282,6 +285,11 @@ $Unsigned = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object $P
   Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne "Valid" })
 Write-Host "not signed ($($Unsigned.Count)):"
 $Unsigned | ForEach-Object { Write-Host "  $($_.FullName.Substring($Stage.Length + 1))" }
+
+if ($StageOnly) {
+  Write-Host "stage only: $Stage"
+  return
+}
 
 Write-Host "4/4 MSI (WiX $WixVersion)"
 # Keep each pin in its own directory so changing -WixVersion or building
