@@ -102,13 +102,36 @@ def fold(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c)).strip()
 
 
+# Names people use for File Explorer (its program is explorer.exe). Without
+# this, "explorer" matched Internet Explorer by a word of its name, which
+# Windows opens in Edge (seen on Windows 18/12/2026).
+_EXPLORER_NAMES = {
+    "explorer",
+    "explorer.exe",
+    "explorador",
+    "explorador de arquivos",
+    "explorador de arquivo",
+    "file explorer",
+    "windows explorer",
+}
+EXPLORER_APP_ID = "Microsoft.Windows.Explorer"
+
+
+def app_alias(query: str) -> str | None:
+    """The program a well-known name stands for, when the Start menu name
+    would mislead: "explorer" for File Explorer. None otherwise."""
+    return "explorer" if fold(query) in _EXPLORER_NAMES else None
+
+
 def match(apps: list[App], query: str, limit: int = MAX_MATCHES) -> list[App]:
     """Apps whose name fits `query`, best first: the same name, a name that
     starts with it, a word that starts with it, then any part of the name
-    or the program file."""
+    or the program file. File Explorer's names find File Explorer only."""
     q = fold(query)
     if not q:
         return []
+    if app_alias(query) == "explorer":
+        return [a for a in apps if a.app_id == EXPLORER_APP_ID][:limit]
     ranked = []
     for i, app in enumerate(apps):
         name = fold(app.name)

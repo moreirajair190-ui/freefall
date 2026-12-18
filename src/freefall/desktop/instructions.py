@@ -25,9 +25,11 @@ type #N "text"            (put text into an element)
 focus #N                  (focus an element)
 
 How to work:
-- Coordinates are pixels of the last screenshot freefall_look or freefall_act returned (at most 1280 px on the long side, origin top-left). Never guess coordinates outside it.
+- Coordinates are pixels of the last screenshot freefall_look or freefall_act returned (its `size`, origin top-left). Never guess coordinates outside it.
 - Prefer, in this order: target the app, act by element (#N), use coordinates only when no element fits.
 - Send several lines in one freefall_act call when the result is predictable; stop after anything that changes the screen a lot (opening an app, a dialog, a page load) and look again.
+- A coordinate line whose target area changed since your last look comes back "stale_target" and the rest of the batch does not run: that guards against clicking into a dialog you have not seen. Look again and send the next lines. Element lines (#N) are re-read by the client and do not have this limit, so prefer them.
+- If a line comes back "interrupted", the user touched the mouse or keyboard: stop, and ask before going on.
 - To open an app, prefer freefall_target with its name: it opens the app for you. To reach the Start menu in drive, press ctrl+escape: some Start menus ignore the Windows key when Freefall presses it.
 - In drive, Claude Desktop's own window may cover the taskbar and other apps: look before clicking near the edges.
 - Shortcuts use ctrl. cmd (also called win) is the Windows key: press it alone, never in a shortcut. Use app menus by keyboard (the item's shortcut, or alt then the arrow keys and return).

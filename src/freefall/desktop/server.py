@@ -180,9 +180,9 @@ class Desktop:
         program, else an installed app opened now. Off Windows, `app` as given."""
         if not self.apps.on_windows:
             return app
-        from .apps_win import fold
+        from .apps_win import app_alias, fold
 
-        q = fold(app).removesuffix(".exe")
+        q = app_alias(app) or fold(app).removesuffix(".exe")
 
         def open_window(wins):
             for w in wins:
@@ -215,6 +215,9 @@ class Desktop:
                 next((x for x in new if chosen.exe and fold(x["exe"]) == chosen.exe), None)
                 or next((x for x in new if fold(chosen.name) in fold(x["title"])), None)
                 or open_window(wins)
+                # One window of a new program and nothing else: the app just
+                # opened, whatever its title says (File Explorer opens as "Início").
+                or (new[0] if len({x["exe"] for x in new}) == 1 else None)
             )
             if hit is not None:
                 return hit["exe"]

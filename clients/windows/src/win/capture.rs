@@ -397,7 +397,13 @@ impl Capture for WinCapture {
         // own capture item. Anything missing fails closed.
         let target = self.target.ok_or("capture: Private mode without a bound target")?;
         let windows = probe::windows();
-        let order = winlist::paint_order(&windows, target);
+        // File Explorer's process also owns the desktop and the taskbars:
+        // never shared (they hold the user's desktop icons) and refused by
+        // CreateForWindow ("Parâmetro incorreto", seen on Windows 18/12/2026).
+        let order: Vec<(isize, [f64; 4])> = winlist::paint_order(&windows, target)
+            .into_iter()
+            .filter(|(h, _)| !winlist::is_shell_window(&probe::class_name(probe::hwnd(*h))))
+            .collect();
         let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect) in order {
             // The app the window belongs to (a Store app frame: the app, not the frame host).

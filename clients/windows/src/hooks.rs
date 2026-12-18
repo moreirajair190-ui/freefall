@@ -28,6 +28,22 @@ pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const VK_ESCAPE: u32 = 0x1B;
 
+/// How far (in physical pixels, on either axis) the cursor must travel
+/// before a user's pointer move counts again. Seen on a real PC (18/12/2026):
+/// with nobody touching the mouse, moves arrived often enough to take over
+/// Drive batches; a device or driver that reports the same or nearly the
+/// same point is not the user moving the mouse.
+pub const JITTER_PX: i32 = 4;
+
+/// Whether a pointer move at `now` counts as the user's, given the last one
+/// that counted. The first move always counts.
+pub fn moved_enough(last: Option<(i32, i32)>, now: (i32, i32)) -> bool {
+    match last {
+        None => true,
+        Some((x, y)) => (now.0 - x).abs() >= JITTER_PX || (now.1 - y).abs() >= JITTER_PX,
+    }
+}
+
 /// What a GetMessageW return value means for a message loop: a message to
 /// dispatch (non-zero), WM_QUIT (0), or an error (-1). Treating -1 as a
 /// message, as `BOOL::as_bool` does, spins the loop forever.
@@ -102,6 +118,15 @@ pub fn mouse(wparam: u32, extra: usize, t: f64) -> Option<UserEvent> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pointer_that_barely_moves_is_not_the_user() {
+        assert!(moved_enough(None, (10, 10)), "the first move counts");
+        assert!(!moved_enough(Some((10, 10)), (10, 10)), "the same point");
+        assert!(!moved_enough(Some((10, 10)), (13, 7)), "jitter under the threshold");
+        assert!(moved_enough(Some((10, 10)), (14, 10)));
+        assert!(moved_enough(Some((10, 10)), (10, 6)));
+    }
+
     use super::*;
     use crate::keys::EXTRA_INFO;
     use freefall_client_core::safety::{Decision, InputArbiter};

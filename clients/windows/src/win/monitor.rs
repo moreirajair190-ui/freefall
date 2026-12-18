@@ -23,6 +23,8 @@ static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+/// Where the user's last counted pointer move was (hook thread only).
+static LAST_MOVE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -71,7 +73,26 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        let user_move =
+            wparam.0 as u32 == hooks::WM_MOUSEMOVE && m.dwExtraInfo as i64 != freefall_client_core::safety::EVENT_TAG;
+        let counts = if user_move {
+            match LAST_MOVE.lock() {
+                Ok(mut last) => {
+                    let here = (m.pt.x, m.pt.y);
+                    let moved = hooks::moved_enough(*last, here);
+                    if moved {
+                        *last = Some(here);
+                    }
+                    moved
+                }
+                Err(_) => true, // never drop input over a poisoned lock
+            }
+        } else {
+            true
+        };
+        if counts {
+            forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        }
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

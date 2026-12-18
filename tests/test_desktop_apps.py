@@ -22,6 +22,8 @@ START_APPS = json.dumps(
         {"Name": "Paint", "AppID": "Microsoft.Paint_8wekyb3d8bbwe!App"},
         {"Name": "Visualizador de Eventos", "AppID": "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}\\eventvwr.msc"},
         {"Name": "Notepad++", "AppID": "{6D809377-6AF0-444B-8957-A3773F02200E}\\Notepad++\\notepad++.exe"},
+        {"Name": "Internet Explorer", "AppID": "Microsoft.InternetExplorer.Default"},
+        {"Name": "Explorador de Arquivos", "AppID": "Microsoft.Windows.Explorer"},
         {"Name": "Calculadora", "AppID": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},
         {"Name": "", "AppID": "blank"},
         "junk",
@@ -34,7 +36,7 @@ def test_start_apps_parse_one_or_many_and_drop_junk():
     apps = parse_start_apps(START_APPS)
     names = [a.name for a in apps]
     assert names.count("Calculadora") == 1, "the same AppID twice is one app"
-    assert "" not in names and len(apps) == 8
+    assert "" not in names and len(apps) == 10
     one = parse_start_apps('{"Name": "Paint", "AppID": "Microsoft.Paint_8wekyb3d8bbwe!App"}')
     assert one == [App("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App")]
     assert parse_start_apps("  ") == []
@@ -122,3 +124,37 @@ def test_only_an_app_id_from_the_list_is_opened(monkeypatch):
     assert len(opened) == 1
     with pytest.raises(RuntimeError):
         Apps(None, runner=lambda a, t: START_APPS, platform="linux").open("Chrome")
+
+
+def test_file_explorer_is_never_internet_explorer():
+    from freefall.desktop.apps_win import app_alias
+
+    apps = parse_start_apps(START_APPS)
+    for asked in ("explorer", "Explorer.exe", "explorador de arquivos", "Explorador", "file explorer"):
+        assert app_alias(asked) == "explorer", asked
+        assert [a.name for a in match(apps, asked)][0] == "Explorador de Arquivos", asked
+    assert app_alias("paint") is None
+    assert [a.name for a in match(apps, "internet explorer")] == ["Internet Explorer"]
+
+
+def test_target_explorer_opens_file_explorer_and_binds_its_window(monkeypatch):
+    import asyncio
+
+    from freefall.desktop.server import Desktop
+    from freefall.desktop.settings import Settings
+
+    opened = []
+    monkeypatch.setattr("freefall.desktop.apps_win.subprocess.Popen", lambda argv, **kw: opened.append(argv))
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("freefall.desktop.server.asyncio.sleep", lambda s: real_sleep(0))
+    windows = ["[]", "[]", json.dumps([{"exe": "explorer", "title": "Início", "pid": 900}])]
+
+    def runner(argv, timeout):
+        if argv[-1] == "--list-windows":
+            return windows.pop(0) if len(windows) > 1 else windows[0]
+        return START_APPS
+
+    apps = Apps("C:\\ext\\freefall-windows.exe", runner=runner, platform="win32")
+    d = Desktop(Settings(), None, apps)
+    assert asyncio.run(d._bind("explorer")) == "explorer"
+    assert opened == [["explorer.exe", "shell:AppsFolder\\Microsoft.Windows.Explorer"]]
