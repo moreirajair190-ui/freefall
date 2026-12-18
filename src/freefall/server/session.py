@@ -1714,7 +1714,7 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
-        if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
+        if self.local and op in ("observe", "look", "run_task", "act", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer
             from ..capture.displays import pick_display
@@ -1732,7 +1732,7 @@ class Session:
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
-        if op in ("act", "observe", "decide") and self.frames_held is not None:
+        if op in ("act", "observe", "look", "decide") and self.frames_held is not None:
             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
             raise ValueError(self.held_message())
         match op:
@@ -1747,6 +1747,30 @@ class Session:
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
+                )
+            case "look":
+                # observe plus what an outside agent (Freefall for Claude
+                # Desktop) needs to act by element: the target app's table
+                # for this frame, as the planner's prompt shows it.
+                if not await self.ring.wait_first():
+                    raise ValueError("no screen frame")
+                await self.fresh()
+                f = self.ring.newest()
+                table = None
+                if self.target_app and not self.local:
+                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    if table is not None and (table.width, table.height) != (f.width, f.height):
+                        table = None
+                return dict(
+                    jpeg=f.b64(),
+                    seq=f.seq,
+                    width=f.width,
+                    height=f.height,
+                    label=self.status,
+                    mode=self.mode,
+                    target=self.target_app,
+                    elements=table.lines() if table is not None else [],
+                    truncated=bool(table is not None and table.truncated),
                 )
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]

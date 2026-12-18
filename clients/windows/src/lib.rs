@@ -97,10 +97,11 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         ..a.clone()
     };
     let owner_token = ensured.owner_token;
-    // A run without --text only checks the connection: no capture backend,
-    // no input hooks; the fake ones stand in and no frame is sent. It still
-    // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    // A run without --text (and without --stay) only checks the connection:
+    // no capture backend, no input hooks; the fake ones stand in and no frame
+    // is sent. It still proves the token of the brain this run started. A
+    // staying client captures for real: the brain's agent drives it.
+    let result = if connection_check_only(a) {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -118,6 +119,11 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         }),
         None => result.map_err(explain),
     }
+}
+
+/// A bare launch (no request, not staying) only checks the connection.
+pub fn connection_check_only(a: &Args) -> bool {
+    a.text.is_none() && a.stay.is_none()
 }
 
 /// "cannot reach the brain" alone does not say what to do: add how to start
@@ -162,6 +168,17 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bare_launch_is_a_connection_check() {
+        let args = |v: &[&str]| runner::parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(connection_check_only(&args(&[])));
+        assert!(!connection_check_only(&args(&["--text", "hi"])));
+        assert!(
+            !connection_check_only(&args(&["--stay"])),
+            "a staying client must use the real capture, not the fake one"
+        );
+    }
 
     #[test]
     fn client_name_reports_the_package_release() {

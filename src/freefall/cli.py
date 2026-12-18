@@ -1577,6 +1577,16 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
+    desk = sub.add_parser(
+        "desktop",
+        help="Freefall for Claude Desktop: MCP over stdio with its own brain and Windows client (no model, no key)",
+    )
+    desk.add_argument("--client", metavar="PATH", help="the freefall-windows binary (default: next to this runtime)")
+    desk.add_argument("--log-dir", metavar="DIR", help="where freefall-desktop.log goes")
+    desk.add_argument("--fake", action="store_true", help="run the client with its fake backends (tests)")
+    desk.add_argument("--frame-ms", type=int, default=400, help="time between frames while the client runs")
+    desk.add_argument("--idle-s", type=float, default=300.0, help="stop the client after this long without a call")
+    desk.set_defaults(func=cmd_desktop)
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
@@ -1921,6 +1931,15 @@ def cmd_speech_model(args):
         return 1
     print("ready", flush=True)
     return 0
+
+
+def cmd_desktop(args):
+    """Switches come from the environment, set by Claude Desktop from the
+    extension's settings: FREEFALL_DESKTOP_ALLOW_ACTIONS,
+    FREEFALL_DESKTOP_ALLOW_DRIVE and FREEFALL_DESKTOP_CONFIRMATIONS."""
+    from .desktop.main import run
+
+    return run(args.client, args.log_dir, fake=args.fake, frame_ms=args.frame_ms, idle_s=args.idle_s)
 
 
 def cmd_mcp(args):

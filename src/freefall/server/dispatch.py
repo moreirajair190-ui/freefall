@@ -202,6 +202,14 @@ class WireGate(SafetyGate):
         return await super().finalize(cmd, v)
 
 
+def batch_reason(parsed, line: str) -> str:
+    """Why one line of a direct batch is not a command."""
+    if "\n" in line or "\r" in line:
+        return "one command per line"
+    reason = getattr(parsed, "reason", None)
+    return reason if reason else "not a command (blank, a comment or prose)"
+
+
 class DryRunOnly(ValueError):
     """A scripted (fake:) planner asked to act outside dry-run."""
 
@@ -661,8 +669,12 @@ class SessionBrain(Brain):
         # (BrainLoop._turn): the client sends it just after the frame.
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
-        if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
-            raise ValueError("invalid command batch")
+        for i, (c, line) in enumerate(zip(commands, lines), 1):
+            if not isinstance(c, Command) or "\n" in line or "\r" in line:
+                # Name the line and why, so the caller can fix it (a bare
+                # "invalid command batch" hid that `press #1` had no element
+                # table on a full-screen session).
+                raise ValueError(f"invalid command batch: line {i} {line[:80]!r}: {batch_reason(c, line)}")
         self.task = "Direct commands"
         # Keys an earlier act holds down turn these lines into chords, as in a turn.
         self._planned_held = set(self.gate.held)

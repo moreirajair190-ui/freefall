@@ -3,12 +3,19 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--stay [--frame-ms MS]]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
+//!
+//! `--stay` keeps the session open with no request of its own: the client
+//! sends a frame every `--frame-ms` (400 by default) and runs what the brain
+//! sends, until the brain closes the session, the user presses Esc twice, or
+//! `--seconds` (only when given) runs out. A local agent drives the brain's
+//! `act` operation meanwhile (Freefall for Claude Desktop).
 
 use std::time::{Duration, Instant};
 
@@ -33,7 +40,26 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// `--stay`: keep the session open without a request (see the module docs).
+    pub stay: Option<Stay>,
 }
+
+/// How a `--stay` client runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stay {
+    /// Time between frames.
+    pub frame_ms: u64,
+    /// `--seconds`, when given: a staying client has no limit otherwise.
+    pub limit: Option<Duration>,
+}
+
+pub const DEFAULT_FRAME_MS: u64 = 400;
+/// Faster than this sends frames the brain only drops.
+pub const MIN_FRAME_MS: u64 = 50;
+/// Printed once a staying client sent its first frame: the brain can act now.
+pub const STAY_READY: &str = "staying: first frame sent, waiting for commands";
+/// Printed when a staying client ends, followed by the reason.
+pub const STAY_ENDED: &str = "stay ended: ";
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
@@ -44,7 +70,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        stay: None,
     };
+    let (mut stay, mut frame_ms, mut seconds_given) = (false, None, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -53,7 +81,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => {
+                a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?;
+                seconds_given = true;
+            }
+            "--stay" => stay = true,
+            "--frame-ms" => {
+                let ms: u64 = value()?.parse().map_err(|_| "frame-ms must be a number")?;
+                if ms < MIN_FRAME_MS {
+                    return Err(format!("frame-ms must be at least {MIN_FRAME_MS}"));
+                }
+                frame_ms = Some(ms);
+            }
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
@@ -79,10 +118,21 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if stay {
+        if a.text.is_some() {
+            return Err("--stay takes its commands from the brain: leave out --text".into());
+        }
+        a.stay = Some(Stay {
+            frame_ms: frame_ms.unwrap_or(DEFAULT_FRAME_MS),
+            limit: seconds_given.then(|| Duration::from_secs(a.seconds)),
+        });
+    } else if frame_ms.is_some() {
+        return Err("--frame-ms goes with --stay".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--stay [--frame-ms MS]]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -248,9 +298,13 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
-        output(NO_SCREEN_SENT.into());
-        return Ok(());
+    let text = match (&a.text, a.stay) {
+        (Some(text), _) => Some(text),
+        (None, Some(_)) => None,
+        (None, None) => {
+            output(NO_SCREEN_SENT.into());
+            return Ok(());
+        }
     };
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
@@ -268,9 +322,20 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = match (text, a.stay) {
+        (Some(text), _) => {
+            c.send_text(text)?;
+            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+        }
+        (None, Some(stay)) => {
+            output(STAY_READY.into());
+            let ended = stay_until_done(&mut c, stay, || start.elapsed());
+            output(format!("{STAY_ENDED}{}", ended.as_deref().unwrap_or_else(|e| e)));
+            ended.map(|_| ())
+        }
+        (None, None) => unreachable!("a run without --text or --stay returned above"),
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -368,6 +433,47 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// The `--stay` loop: answer the brain and send a frame every `frame_ms`.
+/// `Ok(reason)` when the brain closed the session, the user pressed Esc
+/// twice or the time limit ran out; an error for anything else.
+fn stay_until_done<T: Transport>(
+    c: &mut Client<T>,
+    stay: Stay,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<String, String> {
+    let every = Duration::from_millis(stay.frame_ms);
+    let mut last_frame = elapsed();
+    loop {
+        let now = elapsed();
+        if stay.limit.is_some_and(|limit| now >= limit) {
+            return Ok("time limit reached".into());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok("Esc pressed twice".into());
+        }
+        let wait = every.saturating_sub(now.saturating_sub(last_frame));
+        match c.pump(wait.clamp(Duration::from_millis(1), Duration::from_millis(100))) {
+            Ok(_) => {}
+            // The brain closing is how a staying client normally ends: the
+            // agent that drove it is done (or the brain went away).
+            Err(e) if e.starts_with("brain closed the session") => return Ok(e),
+            Err(e) => return Err(e),
+        }
+        if c.stopped() {
+            return Ok("Esc pressed twice".into()); // during a batch
+        }
+        if elapsed().saturating_sub(last_frame) >= every {
+            match c.capture_once() {
+                Ok(_) => {}
+                Err(e) if e.starts_with("brain closed the session") => return Ok(e),
+                Err(e) => return Err(e),
+            }
+            last_frame = elapsed();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +854,161 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn stay_keeps_a_session_open_with_a_frame_interval_and_no_task() {
+        let a = parse_args(&s(&["--fake", "--stay"])).unwrap();
+        assert_eq!(
+            a.stay,
+            Some(Stay {
+                frame_ms: DEFAULT_FRAME_MS,
+                limit: None
+            }),
+            "without --seconds a staying client has no time limit"
+        );
+        let a = parse_args(&s(&["--stay", "--frame-ms", "250", "--seconds", "40"])).unwrap();
+        assert_eq!(
+            a.stay,
+            Some(Stay {
+                frame_ms: 250,
+                limit: Some(Duration::from_secs(40))
+            })
+        );
+        assert_eq!(parse_args(&s(&["--fake"])).unwrap().stay, None);
+        assert!(
+            parse_args(&s(&["--stay", "--text", "hi"]))
+                .unwrap_err()
+                .contains("--text"),
+            "a staying client takes commands from the brain, not a request"
+        );
+        assert!(parse_args(&s(&["--frame-ms", "250"])).unwrap_err().contains("--stay"));
+        assert!(parse_args(&s(&["--stay", "--frame-ms", "10"])).is_err(), "too fast");
+        assert!(parse_args(&s(&["--stay", "--frame-ms", "x"])).is_err());
+    }
+
+    /// A brain that answers session.create, runs `commands` once the first
+    /// frame arrives, and closes after `frames` frames.
+    fn closing_brain(frames: usize, commands: serde_json::Value) -> (String, std::thread::JoinHandle<Received>) {
+        use crate::protocol::{encode, ev};
+        use tungstenite::Message;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut got = Received {
+                frames: 0,
+                kinds: Vec::new(),
+            };
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(_) => {
+                        got.frames += 1;
+                        if got.frames == 1 && !commands.is_null() {
+                            let cmds = encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &commands);
+                            ws.send(Message::text(cmds)).unwrap();
+                        }
+                        if got.frames >= frames {
+                            let _ = ws.close(None);
+                        }
+                    }
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        if kind == ev::SESSION_CREATE {
+                            let created = serde_json::json!({"session": "s_1", "brain": "test"});
+                            let reply = encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created);
+                            ws.send(Message::text(reply)).unwrap();
+                        }
+                        got.kinds.push(kind);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn a_staying_client_sends_frames_and_runs_commands_until_the_brain_closes() {
+        let click = serde_json::json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 10", "mode": "dry-run"}]});
+        let (url, brain) = closing_brain(3, click);
+        let a = parse_args(&s(&["--fake", "--stay", "--frame-ms", "50", "--brain", &url])).unwrap();
+        let (backends, h) = fakes::backends(None);
+        let mut out = Vec::new();
+        run_with_output("test", &a, backends, RunHooks::fake(), |l| out.push(l)).unwrap();
+        let got = brain.join().unwrap();
+        assert!(got.frames >= 3, "{out:?}");
+        assert!(
+            got.kinds.iter().any(|k| k == crate::protocol::ev::COMMAND_RESULTS),
+            "the command's result went back: {:?}",
+            got.kinds
+        );
+        assert!(
+            !got.kinds.iter().any(|k| k == crate::protocol::ev::INPUT_TEXT_APPEND),
+            "no request text"
+        );
+        assert!(h.posted.borrow().is_empty(), "dry-run touches nothing");
+        assert!(out.iter().any(|l| l == STAY_READY), "{out:?}");
+        assert!(out.iter().any(|l| l.starts_with(STAY_ENDED)), "{out:?}");
+    }
+
+    #[test]
+    fn a_staying_client_stops_on_esc_twice() {
+        use crate::safety::{UserEvent, UserEventKind};
+        let (url, brain) = closing_brain(usize::MAX, serde_json::Value::Null);
+        let a = parse_args(&s(&["--fake", "--stay", "--frame-ms", "50", "--brain", &url])).unwrap();
+        let mut polls = 0;
+        let hooks = RunHooks {
+            user_events: Box::new(move || {
+                polls += 1;
+                if polls == 3 {
+                    let esc = |t| UserEvent {
+                        kind: UserEventKind::KeyDown { escape: true },
+                        tag: 0,
+                        t,
+                    };
+                    vec![esc(0.0), esc(0.2)]
+                } else {
+                    Vec::new()
+                }
+            }),
+            ..RunHooks::fake()
+        };
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        brain.join().unwrap();
+        assert!(out.iter().any(|l| l == "stopped: Esc pressed twice"), "{out:?}");
+    }
+
+    #[test]
+    fn a_staying_client_ends_at_its_time_limit() {
+        let (url, brain) = closing_brain(usize::MAX, serde_json::Value::Null);
+        let a = parse_args(&s(&[
+            "--fake",
+            "--stay",
+            "--frame-ms",
+            "50",
+            "--seconds",
+            "1",
+            "--brain",
+            &url,
+        ]))
+        .unwrap();
+        let start = Instant::now();
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |l| out.push(l)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        brain.join().unwrap();
+        assert!(
+            out.iter().any(|l| l.starts_with(STAY_ENDED) && l.contains("time")),
+            "{out:?}"
+        );
     }
 
     #[test]

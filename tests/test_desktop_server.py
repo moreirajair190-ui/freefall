@@ -1,0 +1,424 @@
+"""Freefall for Claude Desktop, end to end on any OS: the tools, the brain
+(no model, no key) on a loopback port, and a client process.
+
+Most tests run tests/desktop_fake_client.py as the client: it speaks the
+protocol like `freefall-windows --fake --stay` and can also serve an element
+table, answer confirmations and press Esc twice. One test runs the real Rust
+client with its fake backends when it is built (clients/target/...).
+Nothing on this machine is captured or touched.
+"""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from websockets.asyncio.server import serve as listen
+
+from freefall.config import Config
+from freefall.desktop.apps_win import Apps
+from freefall.desktop.server import Desktop, line_failed
+from freefall.desktop.settings import Settings
+from freefall.desktop.supervisor import Supervisor
+from freefall.server import Hub
+
+from brain_host import as_brain_host
+from test_elements import FIELD, SEARCH, SEND
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE_CLIENT = [sys.executable, str(ROOT / "tests" / "desktop_fake_client.py")]
+ELEMENTS = [FIELD, SEARCH, SEND]
+ALL_ON = Settings(allow_actions=True, allow_drive=True, confirmations=True)
+
+
+@pytest.fixture(autouse=True)
+def _windows_brain(monkeypatch):
+    # The clients here say platform "windows": the brain reads key names as on Windows.
+    as_brain_host(monkeypatch, "windows")
+
+
+def text_of(content) -> dict:
+    """The JSON at the start of a tool's first text block."""
+    first = content[0].text.split("\n", 1)[0]
+    return json.loads(first)
+
+
+def images(content) -> int:
+    return sum(1 for c in content if getattr(c, "type", "") == "image")
+
+
+@asynccontextmanager
+async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, approve=False, **sup_kw):
+    """A brain on a loopback port, a supervisor and the tools, like
+    `freefall desktop` builds them, with the fake client."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT / "tests"), env.get("PYTHONPATH", "")])
+    env["FAKE_CLIENT_ELEMENTS"] = json.dumps(elements)
+    env["FAKE_CLIENT_ESC"] = str(tmp_path / "esc")
+    env["FAKE_CLIENT_RECORD"] = str(tmp_path / "record.txt")
+    if approve:
+        env["FAKE_CLIENT_CONFIRM"] = "approve"
+    cfg = Config(provider="fake:demo", decider="local", stt="off")
+    cfg.confirmations = settings.confirmations
+    hub = Hub(cfg)
+    resumes = sup_kw.pop("resumes", [])
+
+    async def confirm_resume():
+        return resumes.pop(0) if resumes else False
+
+    sup = Supervisor(
+        hub,
+        client or FAKE_CLIENT,
+        fake=True,
+        frame_ms=sup_kw.pop("frame_ms", 100),
+        env=env,
+        confirm_resume=confirm_resume,
+        log=lambda line: None,
+        **sup_kw,
+    )
+    d = Desktop(settings, sup, Apps(None, platform="linux"))
+    async with listen(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None]) as server:
+        sup.brain_url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/session"
+        try:
+            yield d
+        finally:
+            await sup.close()
+
+
+def recorded(tmp_path) -> list[str]:
+    path = tmp_path / "record.txt"
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def test_result_lines_that_did_not_run_as_written():
+    assert not line_failed("click 4 6 (ok)")
+    assert not line_failed("click 4 6 (ok, simulated)")
+    assert line_failed('type "rm -rf /" (denied: dangerous text)')
+    assert line_failed("press #3 (error: stale_target)")
+    assert line_failed("press ctrl+s (skipped: an earlier line was refused)")
+
+
+def test_look_starts_the_client_in_dry_run_and_shows_the_full_screen(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            assert (await d.status())["client"] == "stopped", "nothing runs before the first call"
+            seen = await d.look()
+            info = text_of(seen)
+            assert info["mode"] == "dry-run" and info["target"] is None
+            assert info["elements"] == 0 and images(seen) == 1, "full screen: always the picture"
+            assert info["size"] == [128, 96]
+            status = await d.status()
+            assert status["client"] == "running" and status["mode"] == "dry-run"
+            assert status["allowed_modes"] == ["dry-run", "background", "drive"]
+
+    asyncio.run(run())
+
+
+def test_an_app_scope_lists_elements_and_acts_by_element(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            seen = await d.target("FixtureApp", "background")
+            info = text_of(seen)
+            assert info["target"] == "FixtureApp" and info["mode"] == "background"
+            assert info["elements"] == 3 and images(seen) == 0, "elements are enough: no picture in auto"
+            assert '#2 button "Search"' in seen[0].text or "#2" in seen[0].text
+            out = await d.act(['type #1 "Jev"', "press #2"])
+            info = text_of(out)
+            assert [line_failed(r) for r in info["results"]] == [False, False], info
+            assert recorded(tmp_path) == ['type #1 "Jev"', "press #2"]
+            assert "not_run" not in info and images(out) == 0
+            # Ask for the picture when wanted.
+            assert images(await d.look(image=True)) == 1
+
+    asyncio.run(run())
+
+
+def test_an_invalid_line_runs_nothing_and_says_which_and_why(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            await d.target("FixtureApp", "background")
+            out = text_of(await d.act(["click 4 6", "press #7", "hello there"]))
+            assert out["error"].startswith("nothing ran")
+            assert [(e["line"], e["error"]) for e in out["lines"]] == [
+                (2, "no element #7 in the table"),
+                (3, "not a command (blank, a comment or prose)"),
+            ]
+            assert recorded(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_press_by_element_on_the_full_screen_says_there_is_no_table(tmp_path):
+    """The `press #1` failure seen on Windows on 18/12/2026, explained: a
+    full-screen session has no element table, so element lines are refused."""
+
+    async def run():
+        async with desktop(tmp_path) as d:
+            out = text_of(await d.act(["press #1"]))
+            assert out["lines"] == [dict(line=1, text="press #1", error="no element table this turn; use coordinates")]
+
+    asyncio.run(run())
+
+
+def test_the_gate_denies_and_the_batch_stops_there(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            await d.target("FixtureApp", "background")
+            out = await d.act(['type #1 "ok"', 'type "rm -rf /"', "press #2"])
+            info = text_of(out)
+            assert not line_failed(info["results"][0])
+            assert "denied" in info["results"][1]
+            assert info["not_run"] == [dict(line=3, text="press #2")]
+            assert recorded(tmp_path) == ['type #1 "ok"']
+            assert images(out) == 1, "something did not run as written: show the screen"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_a_send_button_asks_first(tmp_path, approve):
+    async def run():
+        async with desktop(tmp_path, approve=approve) as d:
+            await d.target("FixtureApp", "background")
+            info = text_of(await d.act(["press #3"]))
+            if approve:
+                assert not line_failed(info["results"][0]) and recorded(tmp_path) == ["press #3"]
+            else:
+                assert "denied" in info["results"][0] and recorded(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_dry_run_plans_and_touches_nothing(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            await d.target("FixtureApp", "dry-run")
+            info = text_of(await d.act(["press #2", "click 10 10"]))
+            assert not any(line_failed(r) for r in info["results"]), info
+            assert "nothing on the computer was touched" in info["simulated"]
+            assert recorded(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_modes_above_the_users_switches_are_refused(tmp_path):
+    async def run():
+        async with desktop(tmp_path, settings=Settings()) as d:
+            out = text_of(await d.target("FixtureApp", "background"))
+            assert "Permitir ações reais" in out["error"]
+            out = text_of(await d.target(None, "drive"))
+            assert "Permitir mouse e teclado reais" in out["error"]
+            assert (await d.status())["client"] == "stopped", "a refused mode starts nothing"
+            # Background needs an app: the full screen has no app to act in.
+        async with desktop(tmp_path) as d:
+            out = text_of(await d.target(None, "background"))
+            assert "one app" in out["error"]
+
+    asyncio.run(run())
+
+
+def test_switching_scope_restarts_the_client(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            await d.target("FixtureApp", "background")
+            first = d.sup.proc.pid
+            await d.look()
+            assert d.sup.proc.pid == first, "the same scope keeps the client"
+            info = text_of(await d.target(None, "dry-run"))
+            assert info["target"] is None and d.sup.proc.pid != first
+            assert len(d.sup.hub.sessions) == 1
+
+    asyncio.run(run())
+
+
+def test_esc_twice_halts_until_the_user_approves_a_resume(tmp_path):
+    async def run():
+        async with desktop(tmp_path, resumes=[False, True]) as d:
+            await d.target("FixtureApp", "background")
+            (tmp_path / "esc").touch()
+            for _ in range(100):
+                if d.sup.halted:
+                    break
+                await asyncio.sleep(0.05)
+            assert d.sup.halted
+            (tmp_path / "esc").unlink()
+            for call in (d.act(["press #2"]), d.look()):
+                assert "parado pelo usuário" in text_of(await call)["error"]
+            assert (await d.status())["halted"] is True
+            # The dialog said no: still halted.
+            assert "parado pelo usuário" in text_of(await d.target("FixtureApp", "background"))["error"]
+            # Yes: back in control, in the mode asked for.
+            info = text_of(await d.target("FixtureApp", "background"))
+            assert info["mode"] == "background" and not d.sup.halted
+            assert recorded(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_stop_goes_back_to_dry_run(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            await d.target("FixtureApp", "background")
+            out = await d.stop()
+            assert out["mode"] == "dry-run" and (await d.status())["client"] == "stopped"
+            info = text_of(await d.look())
+            assert info["mode"] == "dry-run" and info["target"] == "FixtureApp"
+
+    asyncio.run(run())
+
+
+def test_the_client_stops_when_idle(tmp_path):
+    async def run():
+        async with desktop(tmp_path, idle_s=0.4) as d:
+            await d.look()
+            assert d.sup.running
+            for _ in range(60):
+                if not d.sup.running:
+                    break
+                await asyncio.sleep(0.05)
+            assert not d.sup.running and not d.sup.hub.sessions
+            assert text_of(await d.look())["mode"] == "dry-run", "the next call starts it again"
+
+    asyncio.run(run())
+
+
+def test_a_client_that_fails_to_start_says_why(tmp_path):
+    async def run():
+        broken = [sys.executable, "-c", "import sys; print('no display', file=sys.stderr); sys.exit(2)"]
+        async with desktop(tmp_path, client=broken) as d:
+            out = text_of(await d.look())
+            assert "exited with code 2" in out["error"] and "no display" in out["error"]
+            assert "no display" in (await d.status())["last_error"]
+
+    asyncio.run(run())
+
+
+def test_selftest_reports_capture(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            report = await d.selftest()
+            assert report["result"] == "ok" and report["capture"]["ok"]
+
+    asyncio.run(run())
+
+
+# --- the real Rust client, when built --------------------------------------
+
+
+def rust_client() -> Path | None:
+    name = "freefall-windows.exe" if sys.platform == "win32" else "freefall-windows"
+    env = os.environ.get("FREEFALL_TEST_CLIENT")
+    for p in [env] if env else [ROOT / "clients/target/release" / name, ROOT / "clients/target/debug" / name]:
+        if p and Path(p).exists():
+            return Path(p)
+    return None
+
+
+def test_the_rust_client_stays_and_runs_dry_run_commands(tmp_path):
+    client = rust_client()
+    if client is None:
+        pytest.skip("build the client first: cargo build -p freefall-windows (in clients/)")
+
+    async def run():
+        async with desktop(tmp_path, client=[str(client)], frame_ms=100) as d:
+            seen = await d.look()
+            info = text_of(seen)
+            assert info["size"] == [1280, 800] and images(seen) == 1
+            out = text_of(await d.act(["click 100 100", 'type "teste"']))
+            assert not any(line_failed(r) for r in out["results"]) and out["simulated"], out
+            out = text_of(await d.act(["press #1"]))
+            assert "no element table" in out["lines"][0]["error"]
+            assert any(line.startswith("staying:") for line in d.sup.output)
+
+    asyncio.run(run())
+
+
+# --- the MCP stream ----------------------------------------------------------
+
+
+def test_the_stdio_stream_carries_only_json_rpc(tmp_path):
+    """`freefall desktop` as Claude Desktop starts it: every byte on stdout
+    is a JSON-RPC message, even with the brain and the client printing."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT / "tests"), env.get("PYTHONPATH", "")])
+    env["FREEFALL_DESKTOP_LOG_DIR"] = str(tmp_path / "logs")
+    env["FAKE_CLIENT_ELEMENTS"] = "[]"
+    messages = [
+        dict(
+            jsonrpc="2.0",
+            id=1,
+            method="initialize",
+            params=dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="test", version="1")),
+        ),
+        dict(jsonrpc="2.0", method="notifications/initialized"),
+        dict(jsonrpc="2.0", id=2, method="tools/list"),
+        dict(jsonrpc="2.0", id=3, method="tools/call", params=dict(name="freefall_look", arguments={})),
+        dict(jsonrpc="2.0", id=4, method="tools/call", params=dict(name="freefall_status", arguments={})),
+    ]
+    script = (
+        "import sys; sys.argv[0] = 'freefall'; from freefall.cli import main; "
+        "sys.exit(main(['desktop', '--fake', '--frame-ms', '100', '--client', sys.argv[1]]))"
+    )
+    # A one-word launcher for the fake client (supervisor runs [path]).
+    launcher = tmp_path / ("fake-client.cmd" if sys.platform == "win32" else "fake-client")
+    if sys.platform == "win32":
+        launcher.write_text(f'@"{sys.executable}" "{FAKE_CLIENT[1]}" %*\n')
+    else:
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_CLIENT[1]}" "$@"\n')
+        launcher.chmod(0o755)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(launcher)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=tmp_path,
+    )
+    replies = {}
+    try:
+        for m in messages:
+            proc.stdin.write((json.dumps(m) + "\n").encode())
+            proc.stdin.flush()
+            if "id" not in m:
+                continue
+            while m["id"] not in replies:
+                raw = proc.stdout.readline()
+                assert raw, proc.stderr.read().decode()[-2000:]
+                reply = json.loads(raw)  # anything else on stdout fails here
+                assert reply.get("jsonrpc") == "2.0", raw
+                if "id" in reply:
+                    replies[reply["id"]] = reply
+        proc.stdin.close()
+        rest = proc.stdout.read()
+        assert proc.wait(timeout=20) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    for raw in rest.splitlines():
+        assert json.loads(raw).get("jsonrpc") == "2.0", raw
+    init = replies[1]["result"]
+    assert "freefall_act" in init["instructions"] or "Freefall" in init["instructions"]
+    tools = {t["name"]: t for t in replies[2]["result"]["tools"]}
+    assert sorted(tools) == sorted(
+        [
+            "freefall_status",
+            "freefall_look",
+            "freefall_apps",
+            "freefall_target",
+            "freefall_act",
+            "freefall_stop",
+            "freefall_selftest",
+        ]
+    )
+    assert tools["freefall_look"]["annotations"]["readOnlyHint"] is True
+    assert tools["freefall_act"]["annotations"]["destructiveHint"] is True
+    look = replies[3]["result"]
+    assert not look.get("isError"), look
+    kinds = [c["type"] for c in look["content"]]
+    assert kinds == ["text", "image"], kinds
+    log = (tmp_path / "logs" / "freefall-desktop.log").read_text(encoding="utf-8")
+    assert "brain listening on ws://127.0.0.1:" in log and "client: staying" in log

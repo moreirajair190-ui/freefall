@@ -15,6 +15,43 @@ env:
   RUST_TOOLCHAIN: "1.98.1"
 
 jobs:
+  # The desktop server, the client's --stay and the brain changes they rely
+  # on. Linux is the gate (Phase 2's acceptance); Windows runs the same tests
+  # for information until Phase 4 proves the client on a real PC.
+  tests:
+    name: desktop tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Brain
+        shell: bash
+        run: python -m pip install --disable-pip-version-check -e '.[dev]'
+      - name: Client tests (runner, Windows client)
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --lib runner
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows
+          cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows
+      - name: Desktop tests
+        shell: bash
+        run: python -m pytest -p no:cacheprovider -q tests/test_desktop_session.py tests/test_desktop_apps.py tests/test_desktop_supervisor.py tests/test_desktop_server.py
+
   mcpb:
     name: mcpb (windows)
     runs-on: windows-latest
