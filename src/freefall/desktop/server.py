@@ -209,7 +209,9 @@ class Desktop:
         end = loop.time() + 15
         while loop.time() < end:
             await asyncio.sleep(0.5)
-            wins = self.apps.windows()
+            # Never a window that runs as administrator: an installer or an
+            # updater the opened app started (Google's, for Chrome) is not it.
+            wins = [x for x in self.apps.windows() if not x["elevated"]]
             new = [x for x in wins if x["pid"] not in known]
             hit = (
                 next((x for x in new if chosen.exe and fold(x["exe"]) == chosen.exe), None)

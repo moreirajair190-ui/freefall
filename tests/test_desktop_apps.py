@@ -18,6 +18,7 @@ START_APPS = json.dumps(
             "AppID": "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
         },
         {"Name": "Google Chrome", "AppID": "Chrome"},
+        {"Name": "Chrome", "AppID": "C:\\Users\\x\\AppData\\Local\\Old\\chrome.exe"},
         {"Name": "Visual Studio Code", "AppID": "{6D809377-6AF0-444B-8957-A3773F02200E}\\Microsoft VS Code\\Code.exe"},
         {"Name": "Paint", "AppID": "Microsoft.Paint_8wekyb3d8bbwe!App"},
         {"Name": "Visualizador de Eventos", "AppID": "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}\\eventvwr.msc"},
@@ -36,7 +37,7 @@ def test_start_apps_parse_one_or_many_and_drop_junk():
     apps = parse_start_apps(START_APPS)
     names = [a.name for a in apps]
     assert names.count("Calculadora") == 1, "the same AppID twice is one app"
-    assert "" not in names and len(apps) == 10
+    assert "" not in names and len(apps) == 11
     one = parse_start_apps('{"Name": "Paint", "AppID": "Microsoft.Paint_8wekyb3d8bbwe!App"}')
     assert one == [App("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App")]
     assert parse_start_apps("  ") == []
@@ -158,3 +159,31 @@ def test_target_explorer_opens_file_explorer_and_binds_its_window(monkeypatch):
     d = Desktop(Settings(), None, apps)
     assert asyncio.run(d._bind("explorer")) == "explorer"
     assert opened == [["explorer.exe", "shell:AppsFolder\\Microsoft.Windows.Explorer"]]
+
+
+def test_chrome_is_the_browsers_own_entry_not_a_lookalike_shortcut():
+    apps = parse_start_apps(START_APPS)
+    for asked in ("chrome", "Chrome", "google chrome"):
+        assert [a.app_id for a in match(apps, asked)] == ["Chrome"], asked
+
+
+def test_an_installer_running_as_administrator_is_never_bound(monkeypatch):
+    import asyncio
+
+    from freefall.desktop.server import Desktop
+    from freefall.desktop.settings import Settings
+
+    monkeypatch.setattr("freefall.desktop.apps_win.subprocess.Popen", lambda argv, **kw: None)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("freefall.desktop.server.asyncio.sleep", lambda s: real_sleep(0))
+    updater = {"exe": "GoogleUpdate", "title": "Instalador do Google Chrome", "pid": 5, "elevated": True}
+    browser = {"exe": "chrome", "title": "Nova guia - Google Chrome", "pid": 6}
+    windows = ["[]", "[]", json.dumps([updater]), json.dumps([updater, browser])]
+
+    def runner(argv, timeout):
+        if argv[-1] == "--list-windows":
+            return windows.pop(0) if len(windows) > 1 else windows[0]
+        return START_APPS
+
+    d = Desktop(Settings(), None, Apps("C:\\ext\\freefall-windows.exe", runner=runner, platform="win32"))
+    assert asyncio.run(d._bind("chrome")) == "chrome"

@@ -115,6 +115,16 @@ _EXPLORER_NAMES = {
     "windows explorer",
 }
 EXPLORER_APP_ID = "Microsoft.Windows.Explorer"
+# Browsers whose own Start entry has a registered AppID. A PC can also list
+# an old shortcut named "Chrome" that points at another chrome.exe: opening
+# it started Google's installer instead of the browser (seen 18/12/2026).
+_PREFERRED_APP_IDS = {
+    "chrome": "Chrome",
+    "google chrome": "Chrome",
+    "edge": "MSEdge",
+    "microsoft edge": "MSEdge",
+    "firefox": "308046B0AF4A39CB",
+}
 
 
 def app_alias(query: str) -> str | None:
@@ -132,6 +142,9 @@ def match(apps: list[App], query: str, limit: int = MAX_MATCHES) -> list[App]:
         return []
     if app_alias(query) == "explorer":
         return [a for a in apps if a.app_id == EXPLORER_APP_ID][:limit]
+    preferred = _PREFERRED_APP_IDS.get(q)
+    if preferred and any(a.app_id == preferred for a in apps):
+        return [a for a in apps if a.app_id == preferred][:limit]
     ranked = []
     for i, app in enumerate(apps):
         name = fold(app.name)
