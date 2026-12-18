@@ -279,6 +279,16 @@ class Desktop:
             if self.sup.halted:
                 return self._error(str(Halted()))
             return self._error(str(exc))
+        except Exception as exc:
+            # The client went away mid-batch (it crashed or was stopped):
+            # say so with its own reason, never a raw socket error.
+            if self.sup.halted:
+                return self._error(str(Halted()))
+            await asyncio.sleep(0.3)  # let its last output arrive
+            why = self.sup.last_error or (list(self.sup.errors) or [type(exc).__name__])[-1]
+            return self._error(
+                f"the client stopped during this batch: {why}. Some lines may have run: look before acting again."
+            )
         finally:
             self.sup.busy -= 1
         results = list(results)

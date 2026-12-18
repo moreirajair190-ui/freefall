@@ -10,6 +10,7 @@ FAKE_CLIENT_CONFIRM   "approve" to approve confirmations (default: deny, as a he
 FAKE_CLIENT_ESC       a path: when that file exists, act as if Esc was pressed twice
 FAKE_CLIENT_RECORD    a path: every command line received is appended there
 FAKE_CLIENT_TABLE_MS  delay the first element table this long (a slow machine)
+FAKE_CLIENT_CRASH_ON  a command line: on receiving it, fail like a capture error and exit
 
 Like the Rust client, it proves FREEFALL_OWNER_TOKEN when FREEFALL_OWNER_BRAIN
 names the brain it connects to.
@@ -88,6 +89,7 @@ async def main(a):
     esc = os.environ.get("FAKE_CLIENT_ESC")
     record = os.environ.get("FAKE_CLIENT_RECORD")
     late_ms = int(os.environ.get("FAKE_CLIENT_TABLE_MS", "0"))
+    crash_on = os.environ.get("FAKE_CLIENT_CRASH_ON")
     t0 = time.monotonic()
     ids = 0
 
@@ -154,6 +156,13 @@ async def main(a):
                 if event["type"] == "computer.commands":
                     results = []
                     for c in d.get("cmds", []):
+                        if crash_on and c["line"] == crash_on:
+                            print(
+                                "error: capture: window item: Parâmetro incorreto. (0x80070057)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            os._exit(1)
                         # Dry-run posts nothing, as in the Rust client.
                         if record and a["mode"] != "dry-run":
                             with open(record, "a", encoding="utf-8") as fh:

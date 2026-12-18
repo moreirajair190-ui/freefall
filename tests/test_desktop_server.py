@@ -53,7 +53,9 @@ def images(content) -> int:
 
 
 @asynccontextmanager
-async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, approve=False, table_ms=0, **sup_kw):
+async def desktop(
+    tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, approve=False, table_ms=0, crash_on=None, **sup_kw
+):
     """A brain on a loopback port, a supervisor and the tools, like
     `freefall desktop` builds them, with the fake client."""
     env = dict(os.environ)
@@ -64,6 +66,8 @@ async def desktop(tmp_path, settings=ALL_ON, client=None, elements=ELEMENTS, app
     if approve:
         env["FAKE_CLIENT_CONFIRM"] = "approve"
     env["FAKE_CLIENT_TABLE_MS"] = str(table_ms)
+    if crash_on:
+        env["FAKE_CLIENT_CRASH_ON"] = crash_on
     cfg = Config(provider="fake:demo", decider="local", stt="off")
     cfg.confirmations = settings.confirmations
     hub = Hub(cfg, owner_token=TOKEN)
@@ -342,6 +346,21 @@ def test_a_client_that_fails_to_start_says_why(tmp_path):
             out = text_of(await d.look())
             assert "exited with code 2" in out["error"] and "no display" in out["error"]
             assert "no display" in (await d.status())["last_error"]
+
+    asyncio.run(run())
+
+
+def test_a_client_that_dies_mid_batch_is_reported_plainly(tmp_path):
+    """Seen on Windows: the client ended on a capture error mid-act and the
+    tool answered with a raw websocket error."""
+
+    async def run():
+        async with desktop(tmp_path, crash_on="press #2") as d:
+            await d.target("FixtureApp", "background")
+            out = text_of(await d.act(['type #1 "x"', "press #2"]))
+            assert out["error"].startswith("the client stopped during this batch: capture: window item"), out
+            assert "look before acting again" in out["error"]
+            assert text_of(await d.look())["target"] == "FixtureApp", "the next call starts it again"
 
     asyncio.run(run())
 

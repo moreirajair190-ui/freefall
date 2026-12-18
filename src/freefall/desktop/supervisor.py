@@ -306,6 +306,8 @@ class Supervisor:
             if watch and line == STOPPED_LINE:
                 self.halted = True
                 self.last_error = HALTED_MESSAGE
+            elif not watch and line.startswith("error:") and not self.halted:
+                self.last_error = line.removeprefix("error:").strip()
 
     async def _idle_loop(self) -> None:
         tick = max(0.05, min(5.0, self.idle_s / 4))

@@ -424,8 +424,18 @@ impl Capture for WinCapture {
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
+        let mut refused: Option<String> = None;
         for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
+            // A window Windows will not capture (Chrome's address bar
+            // suggestions, a menu) is left out of the frame: that only ever
+            // shows less. Seen on Windows 18/12/2026, where it ended the run.
+            let img = match self.window_image(hwnd) {
+                Ok(img) => img.clone(),
+                Err(e) => {
+                    refused.get_or_insert(e);
+                    continue;
+                }
+            };
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
@@ -437,7 +447,7 @@ impl Capture for WinCapture {
             images.push((img, rect, part));
         }
         if images.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
+            return Err(refused.unwrap_or_else(|| "capture: no window of the target app on screen".into()));
         }
         let layers: Vec<Layer> = images
             .iter()
