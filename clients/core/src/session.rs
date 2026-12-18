@@ -756,6 +756,17 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        // Which input did it, so a takeover nobody remembers can be traced
+        // (a mouse that drifts, another program's input without our tag).
+        let what = if d == Decision::KillAll {
+            "stopped everything"
+        } else {
+            "interrupted"
+        };
+        self.log.push(format!(
+            "user input {what}: {:?} at {:.2} s (tag {:#x})",
+            e.kind, e.t, e.tag
+        ));
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();

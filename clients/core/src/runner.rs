@@ -361,7 +361,7 @@ pub fn run_with_output(
         }
         (None, Some(stay)) => {
             output(STAY_READY.into());
-            let ended = stay_until_done(&mut c, stay, || start.elapsed());
+            let ended = stay_until_done(&mut c, stay, || start.elapsed(), &mut output);
             output(format!("{STAY_ENDED}{}", ended.as_deref().unwrap_or_else(|e| e)));
             ended.map(|_| ())
         }
@@ -469,10 +469,26 @@ fn wait_for_task<T: Transport>(
 /// The `--stay` loop: answer the brain and send a frame every `frame_ms`.
 /// `Ok(reason)` when the brain closed the session, the user pressed Esc
 /// twice or the time limit ran out; an error for anything else.
+/// The session log goes to `output` as it happens (a staying client may run
+/// for hours; its log is how the desktop server sees takeovers and refusals).
 fn stay_until_done<T: Transport>(
     c: &mut Client<T>,
     stay: Stay,
     mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+) -> Result<String, String> {
+    let result = stay_loop(c, stay, &mut elapsed, output);
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+    result
+}
+
+fn stay_loop<T: Transport>(
+    c: &mut Client<T>,
+    stay: Stay,
+    elapsed: &mut impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
 ) -> Result<String, String> {
     let every = Duration::from_millis(stay.frame_ms);
     let mut last_frame = elapsed();
@@ -495,6 +511,9 @@ fn stay_until_done<T: Transport>(
         }
         if c.stopped() {
             return Ok("Esc pressed twice".into()); // during a batch
+        }
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
         }
         if elapsed().saturating_sub(last_frame) >= every {
             match c.capture_once() {
@@ -1145,6 +1164,51 @@ mod tests {
         run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
         brain.join().unwrap();
         assert!(out.iter().any(|l| l == "stopped: Esc pressed twice"), "{out:?}");
+    }
+
+    #[test]
+    fn a_staying_client_reports_what_interrupted_it_as_it_happens() {
+        use crate::safety::{UserEvent, UserEventKind};
+        let click = serde_json::json!({"cmds": [
+            {"cmd_id": "c_1", "line": "wait 3000", "mode": "dry-run"},
+            {"cmd_id": "c_2", "line": "click 10 10", "mode": "dry-run"}
+        ]});
+        let (url, brain) = closing_brain(usize::MAX, click);
+        let a = parse_args(&s(&[
+            "--fake",
+            "--stay",
+            "--frame-ms",
+            "50",
+            "--seconds",
+            "2",
+            "--brain",
+            &url,
+        ]))
+        .unwrap();
+        let mut polls = 0;
+        let hooks = RunHooks {
+            user_events: Box::new(move || {
+                polls += 1;
+                if polls == 6 {
+                    vec![UserEvent {
+                        kind: UserEventKind::MouseDown,
+                        tag: 0,
+                        t: 0.5,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }),
+            ..RunHooks::fake()
+        };
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        brain.join().unwrap();
+        let logged = out
+            .iter()
+            .position(|l| l.starts_with("log: user input interrupted: MouseDown"));
+        let ended = out.iter().position(|l| l.starts_with(STAY_ENDED));
+        assert!(logged.is_some() && logged < ended, "logged before the end: {out:?}");
     }
 
     #[test]
