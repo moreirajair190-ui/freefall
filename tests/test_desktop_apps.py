@@ -187,3 +187,17 @@ def test_an_installer_running_as_administrator_is_never_bound(monkeypatch):
 
     d = Desktop(Settings(), None, Apps("C:\\ext\\freefall-windows.exe", runner=runner, platform="win32"))
     assert asyncio.run(d._bind("chrome")) == "chrome"
+
+
+def test_a_minimized_window_is_named_plainly():
+    import asyncio
+
+    import pytest as _pytest
+
+    from freefall.desktop.server import Desktop
+    from freefall.desktop.settings import Settings
+
+    chrome = {"exe": "chrome", "title": "Google Chrome", "pid": 6, "minimized": True}
+    apps = Apps("C:\\ext\\freefall-windows.exe", runner=lambda a, t: json.dumps([chrome]), platform="win32")
+    with _pytest.raises(ValueError, match="minimized"):
+        asyncio.run(Desktop(Settings(), None, apps)._bind("chrome"))

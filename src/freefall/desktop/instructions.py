@@ -31,6 +31,7 @@ How to work:
 - A coordinate line whose target area changed since your last look comes back "stale_target" and the rest of the batch does not run: that guards against clicking into a dialog you have not seen. Look again and send the next lines. Element lines (#N) are re-read by the client and do not have this limit, so prefer them.
 - If a line comes back "interrupted", the user touched the mouse or keyboard: stop, and ask before going on.
 - To open an app, prefer freefall_target with its name: it opens the app for you. To reach the Start menu in drive, press ctrl+escape: some Start menus ignore the Windows key when Freefall presses it.
+- Freefall works with visible windows only: if an app is minimized, ask the user to restore it.
 - In drive, Claude Desktop's own window may cover the taskbar and other apps: look before clicking near the edges.
 - Shortcuts use ctrl. cmd (also called win) is the Windows key: press it alone, never in a shortcut. Use app menus by keyboard (the item's shortcut, or alt then the arrow keys and return).
 - In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt".

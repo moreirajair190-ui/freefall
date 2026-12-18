@@ -27,7 +27,7 @@ from .supervisor import ClientFailed, Halted, Scope, Supervisor
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.3.0-alpha"
+VERSION = "0.3.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
@@ -194,10 +194,15 @@ class Desktop:
             return None
 
         before = self.apps.windows()
-        w = open_window(before)
+        w = open_window([x for x in before if not x["minimized"]]) or open_window(before)
         if w is not None:
             if w["elevated"]:
                 raise ValueError(f"{w['exe']} runs as administrator: Freefall cannot act in it")
+            if w["minimized"]:
+                raise ValueError(
+                    f"the {w['exe']} window is minimized: Freefall only works with visible windows. "
+                    "Ask the user to restore it from the taskbar, then try again."
+                )
             return w["exe"]
         found = self.apps.find(app)
         if not found:
