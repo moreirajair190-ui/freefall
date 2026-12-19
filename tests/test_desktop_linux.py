@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import zipfile
 from pathlib import Path
 
@@ -24,6 +25,10 @@ from freefall.desktop.apps_linux import (
 )
 from freefall.desktop.files import Files, parse_user_dirs
 from freefall.desktop.instructions import instructions
+
+# Linux paths, desktop entries and POSIX file modes: these run where the
+# Linux extension runs.
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Linux behavior")
 
 XED = """[Desktop Entry]
 Name=Text Editor
