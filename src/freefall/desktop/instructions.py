@@ -41,6 +41,7 @@ How to work:
 - Prefer, in this order: a direct tool (freefall_open, freefall_files, freefall_read), target the app and act by element (#N), keyboard shortcuts, and coordinates only when nothing else fits.
 - Send several lines in one freefall_act call when the result is predictable; stop after anything that changes the screen a lot (opening an app, a dialog, a page load) and look again.
 - A coordinate line whose target area changed since your last look comes back "stale_target" and the rest of the batch does not run: that guards against clicking into a dialog you have not seen. Look again and send the next lines. Element lines (#N) are re-read by the client and do not have this limit, so prefer them.
+- To type into an app, target it in background and type by element (type #N "..."). In drive Freefall cannot see which field has the focus, so with confirmations on every type and return there asks the user in a dialog: use drive for clicking, menus and switching apps, not for writing text.
 - If a line comes back "interrupted", the user touched the mouse or keyboard: stop, and ask before going on.
 - After the last step, check the result with a look and tell the user in one or two sentences what was done. If something did not work, say so plainly instead of claiming success.
 {system_lines}

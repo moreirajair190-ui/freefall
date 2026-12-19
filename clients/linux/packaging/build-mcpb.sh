@@ -84,8 +84,17 @@ for f in "$EXT"/runtime/brain/python/lib/python3*/site-packages/*.dist-info/dire
   rm -f "$f"
   sed -i "\#^$(basename "$dist")/direct_url.json,#d" "$dist/RECORD"
 done
-# Pip, its caches and the test suites are not needed at run time.
-rm -rf "$EXT"/runtime/brain/python/lib/python3*/test "$EXT"/runtime/brain/python/lib/python3*/idlelib
+# Only what `python3 -m freefall.cli desktop` needs: no Tk, IDLE, tests,
+# headers, pip or console scripts (their first line holds this machine's
+# path). Debug symbols stripped (the standalone build keeps them: 180 MB).
+PY="$EXT/runtime/brain/python"
+rm -rf "$PY"/lib/python3*/test "$PY"/lib/python3*/idlelib "$PY"/lib/python3*/tkinter "$PY"/lib/python3*/turtledemo \
+  "$PY"/lib/python3*/ensurepip "$PY"/lib/python3*/site-packages/pip "$PY"/lib/python3*/site-packages/pip-*.dist-info \
+  "$PY"/lib/tcl* "$PY"/lib/tk* "$PY"/lib/libtcl* "$PY"/lib/itcl* "$PY"/lib/thread* "$PY"/lib/pkgconfig \
+  "$PY"/include "$PY"/share "$PY"/lib/python3*/lib-dynload/_tkinter*.so
+find "$PY/bin" -mindepth 1 ! -name 'python3' ! -name 'python3.*[0-9]' -exec rm -f {} +
+strip --strip-unneeded "$PY"/bin/python3.* "$PY"/lib/libpython3*.so* 2>/dev/null || true
+find "$PY/lib" -name '*.so' -exec strip --strip-unneeded {} + 2>/dev/null || true
 SITE=$(echo "$EXT"/runtime/brain/python/lib/python3*/site-packages)
 LEAKS=$(grep -rlF --binary-files=text -e "$ROOT" "$EXT/runtime/bin" "$SITE/freefall" "$SITE"/freefall-*.dist-info || true)
 if [ -n "$LEAKS" ]; then

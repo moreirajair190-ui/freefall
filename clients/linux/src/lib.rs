@@ -241,27 +241,17 @@ pub fn dialog_answer(code: Option<i32>) -> Option<bool> {
     }
 }
 
-/// Whether the locale in effect is UTF-8 (LC_ALL, else LC_CTYPE, else LANG).
-pub fn utf8_locale(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .find_map(|k| env(k).filter(|v| !v.is_empty()))
-        .is_some_and(|v| {
-            let v = v.to_ascii_lowercase();
-            v.contains("utf-8") || v.contains("utf8")
-        })
-}
-
 /// Ask a Yes/No question with the first dialog program that can show it.
 /// No program, or no answer in time: No.
 pub fn ask(text: &str) -> Option<bool> {
     for (program, args) in dialog_commands(text) {
         let mut cmd = std::process::Command::new(program);
         cmd.args(&args);
-        // GLib refuses "Não" from a non-UTF-8 locale (C, POSIX).
-        if !utf8_locale(&|k| std::env::var(k).ok()) {
-            cmd.env("LC_ALL", "C.UTF-8");
-        }
+        // GLib refuses "Não" unless the locale in effect is UTF-8 and
+        // installed (LANG=pt_BR.UTF-8 without that locale fails too, seen on
+        // Xvfb 19/12/2026). Every word the dialog shows is ours, so C.UTF-8
+        // (built into glibc since 2.35) loses nothing.
+        cmd.env("LC_ALL", "C.UTF-8");
         let Ok(mut child) = cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -626,18 +616,6 @@ mod tests {
         assert_eq!(dialog_answer(Some(5)), Some(false), "zenity timed out");
         assert_eq!(dialog_answer(Some(255)), None);
         assert_eq!(dialog_answer(None), None);
-    }
-
-    #[test]
-    fn a_dialog_gets_a_utf8_locale() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
-        };
-        assert!(utf8_locale(&env(&[("LANG", "pt_BR.UTF-8")])));
-        assert!(utf8_locale(&env(&[("LC_ALL", "C.utf8"), ("LANG", "C")])));
-        assert!(!utf8_locale(&env(&[("LC_ALL", "C"), ("LANG", "pt_BR.UTF-8")])));
-        assert!(!utf8_locale(&env(&[])));
-        assert!(utf8_locale(&env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])));
     }
 
     #[test]

@@ -203,12 +203,33 @@ impl Source for DbusSource {
         } else {
             self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
         };
-        let length = text.chars().count() as i32;
+        let length = insert_length(text);
         let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
         if ok {
             Ok(())
         } else {
             Err("bad_command: the field refused the text".into())
         }
+    }
+}
+
+/// The `length` EditableText.InsertText gets: bytes of UTF-8. at-spi2-atk
+/// hands it to GTK's `gtk_editable_insert_text`, which counts bytes, so a
+/// count of characters cut accented text short ("Acentuação: ç ã é." lost
+/// its last four characters, seen on Xvfb 19/12/2026); Qt inserts the whole
+/// string whatever the length says.
+pub fn insert_length(text: &str) -> i32 {
+    i32::try_from(text.len()).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_length_counts_utf8_bytes() {
+        assert_eq!(insert_length("abc"), 3);
+        assert_eq!(insert_length("ç ã é."), 9);
+        assert_eq!(insert_length(""), 0);
     }
 }

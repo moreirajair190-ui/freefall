@@ -96,7 +96,13 @@ def run(
 
     async def start_brain():
         nonlocal listener
-        listener = await listen(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], logger=ws_logger())
+        # No keepalive pings: the client answers them from the thread that
+        # also waits on a confirmation dialog, so a user who took more than
+        # 40 s to answer lost the session (seen on Xvfb 19/12/2026). The
+        # supervisor already sees the client die (it is our child process).
+        listener = await listen(
+            hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], logger=ws_logger(), ping_interval=None
+        )
         port = listener.sockets[0].getsockname()[1]
         sup.brain_url = f"ws://127.0.0.1:{port}/v1/session"
         say(f"brain listening on {sup.brain_url} (provider {cfg.provider}, decider {cfg.decider})")
