@@ -15,6 +15,7 @@ use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
+use freefall_client_core::safety::UserEventKind;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::composite::{self, ConnectionExt as _};
@@ -275,6 +276,101 @@ impl X11 {
     pub fn pointer(&self) -> Result<(i16, i16), String> {
         let p = self.conn.query_pointer(self.root).map_err(e)?.reply().map_err(e)?;
         Ok((p.root_x, p.root_y))
+    }
+
+    /// The managed windows bottom to top, described for `--list-windows`
+    /// ([`crate::winlist::listed`] filters them).
+    pub fn raw_windows(&self) -> Vec<crate::winlist::RawWindow> {
+        let mut ids = self.prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096);
+        if ids.is_empty() {
+            ids = self.prop32(self.root, self.atoms.client_list, AtomEnum::WINDOW, 4096);
+        }
+        let intern = |name: &[u8]| -> u32 {
+            self.conn
+                .intern_atom(false, name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+                .unwrap_or(0)
+        };
+        let net_wm_name = intern(b"_NET_WM_NAME");
+        let utf8 = intern(b"UTF8_STRING");
+        let window_type = intern(b"_NET_WM_WINDOW_TYPE");
+        let mut names: HashMap<u32, String> = HashMap::new();
+        let mut atom_name = |atom: u32| -> String {
+            names
+                .entry(atom)
+                .or_insert_with(|| {
+                    self.conn
+                        .get_atom_name(atom)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| String::from_utf8_lossy(&r.name).into_owned())
+                        .unwrap_or_default()
+                })
+                .clone()
+        };
+        let bytes = |w: Window, prop: u32, kind: u32| -> Vec<u8> {
+            self.conn
+                .get_property(false, w, prop, kind, 0, 1024)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.value)
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            let pid = self
+                .prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
+                .first()
+                .copied();
+            let mut title = String::from_utf8_lossy(&bytes(id, net_wm_name, utf8)).into_owned();
+            if title.is_empty() {
+                title =
+                    String::from_utf8_lossy(&bytes(id, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into())).into_owned();
+            }
+            let class = bytes(id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            let types = self
+                .prop32(id, window_type, AtomEnum::ATOM, 32)
+                .into_iter()
+                .map(|a| atom_name(a).trim_start_matches("_NET_WM_WINDOW_TYPE_").to_string())
+                .collect();
+            let states = self
+                .prop32(id, self.atoms.wm_state, AtomEnum::ATOM, 64)
+                .into_iter()
+                .map(|a| atom_name(a).trim_start_matches("_NET_WM_STATE_").to_string())
+                .collect();
+            let (exe, comm, uid) = match pid {
+                Some(pid) => (
+                    std::fs::read_link(format!("/proc/{pid}/exe"))
+                        .ok()
+                        .and_then(|p| crate::proc::exe_name(&p.to_string_lossy())),
+                    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .ok()
+                        .map(|c| c.trim().to_string()),
+                    std::fs::read_to_string(format!("/proc/{pid}/status"))
+                        .ok()
+                        .as_deref()
+                        .and_then(crate::winlist::uid_from_status),
+                ),
+                None => (None, None, None),
+            };
+            out.push(crate::winlist::RawWindow {
+                pid,
+                title,
+                class,
+                types,
+                states,
+                exe,
+                comm,
+                uid,
+            });
+        }
+        out
     }
 
     /// Candidates for `--private`: every process that owns a window, by
@@ -767,6 +863,7 @@ pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
         .name("freefall-xi2-monitor".into())
         .spawn(move || {
             let start = Instant::now();
+            let mut last_move: Option<(i16, i16)> = None;
             loop {
                 let Ok(event) = x.conn.wait_for_event() else { return };
                 let t = start.elapsed().as_secs_f64();
@@ -779,10 +876,20 @@ pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
                     }
                     _ => None,
                 };
-                if let Some((kind, detail, source)) = raw
-                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, &xtest, t)
-                    && tx.send(monitor::Signal::User(u)).is_err()
-                {
+                let Some((kind, detail, source)) = raw else { continue };
+                let Some(u) = monitor::from_raw(kind, detail, source, &escape, &xtest, t) else {
+                    continue;
+                };
+                // The user's own small moves (tremor, touchpad noise) are
+                // dropped; the agent's (tagged) pass for the arbiter to ignore.
+                if u.kind == UserEventKind::MouseMove && u.tag == 0 {
+                    let Ok(now) = x.pointer() else { continue };
+                    if !monitor::moved_enough(last_move, now) {
+                        continue;
+                    }
+                    last_move = Some(now);
+                }
+                if tx.send(monitor::Signal::User(u)).is_err() {
                     return; // the session ended
                 }
             }

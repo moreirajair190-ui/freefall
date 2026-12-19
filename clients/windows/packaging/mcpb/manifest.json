@@ -5,7 +5,7 @@
   "display_name": "Freefall para Claude",
   "version": "@VERSION@",
   "description": "O Claude enxerga e opera o computador pelo Freefall: um app em segundo plano ou a tela inteira, só nos modos que você liberar.",
-  "long_description": "Extensão do Claude Desktop feita a partir do Freefall (walidboulanouar/freefall, licença MIT). O Claude planeja cada passo nesta conversa; o Freefall captura a tela, lê botões e campos e executa cliques e teclas, passando antes pelo seu portão de segurança. Não usa chave de API nem outro provedor: o cérebro do Freefall roda aqui sem modelo. Por padrão só o modo Teste funciona (mostra o que faria e não mexe em nada). Os modos Segundo plano e Mouse real dependem das chaves abaixo, que só você muda. Esc duas vezes para tudo; para voltar, você confirma numa janela do Windows. Versão de prévia: o cliente Windows do Freefall ainda está sendo provado em máquinas reais.",
+  "long_description": "Extensão do Claude Desktop feita a partir do Freefall (walidboulanouar/freefall, licença MIT). O Claude planeja cada passo nesta conversa; o Freefall captura a tela, lê botões e campos e executa cliques e teclas, passando antes pelo seu portão de segurança. Não usa chave de API nem outro provedor: o cérebro do Freefall roda aqui sem modelo. Por padrão só o modo Teste funciona (mostra o que faria e não mexe em nada). Os modos Segundo plano e Mouse real dependem das chaves abaixo, que só você muda. Esc duas vezes para tudo; para voltar, você confirma numa janela no computador. Funciona no Windows e no Linux (X11; no Wayland com limites).",
   "author": { "name": "Jair Moreira", "url": "https://github.com/moreirajair190-ui" },
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/moreirajair190-ui/freefall" },
@@ -33,13 +33,13 @@
     "allow_drive": {
       "type": "boolean",
       "title": "Permitir mouse e teclado reais",
-      "description": "Modo Mouse real: o Claude usa o mouse e o teclado de verdade, na tela inteira (área de trabalho, barra de tarefas, troca entre apps). Mexer no mouse ou no teclado pausa; Esc duas vezes para tudo.",
+      "description": "Modo Mouse real: o Claude usa o mouse e o teclado de verdade, na tela inteira (área de trabalho, barra de tarefas ou painel, troca entre apps). Mexer no mouse ou no teclado pausa; Esc duas vezes para tudo.",
       "default": false
     },
     "confirmations": {
       "type": "boolean",
       "title": "Confirmações",
-      "description": "Pergunta numa janela do Windows antes de enviar, apagar, pagar ou digitar sem saber onde. Sem resposta em 55 segundos, vale Não. Recomendado deixar ligado.",
+      "description": "Pergunta numa janela no computador antes de enviar, apagar, pagar ou digitar sem saber onde. Sem resposta em 55 segundos, vale Não. Recomendado deixar ligado.",
       "default": true
     }
   },
@@ -50,7 +50,10 @@
     { "name": "freefall_target", "description": "Escolhe o app (ou a tela inteira) e o modo; abre o app se preciso." },
     { "name": "freefall_act", "description": "Executa linhas de comando pelo portão de segurança." },
     { "name": "freefall_stop", "description": "Cancela, solta teclas e botões e volta ao modo Teste." },
-    { "name": "freefall_selftest", "description": "Diagnostica a instalação neste PC com o app de teste." }
+    { "name": "freefall_selftest", "description": "Diagnostica a instalação neste PC com o app de teste." },
+    { "name": "freefall_open", "description": "Abre um link no navegador, ou um arquivo ou pasta no app padrão." },
+    { "name": "freefall_files", "description": "Arquivos mais recentes de uma pasta (Downloads, Documentos...)." },
+    { "name": "freefall_read", "description": "Traz para a conversa o texto de um PDF ou documento, ou uma imagem." }
   ],
-  "compatibility": { "platforms": ["win32"], "runtimes": { "node": ">=18.0.0" } }
+  "compatibility": { "platforms": ["@PLATFORM@"], "runtimes": { "node": ">=18.0.0" } }
 }

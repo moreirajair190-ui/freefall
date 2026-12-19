@@ -181,6 +181,7 @@ def parse_windows(text: str) -> list[dict]:
                 pid=w.get("pid") if isinstance(w.get("pid"), int) else None,
                 minimized=w.get("minimized") is True,
                 elevated=w.get("elevated") is True,
+                **({"class": w["class"]} if isinstance(w.get("class"), str) else {}),
             )
         )
     return out
@@ -203,6 +204,17 @@ class Apps:
     @property
     def on_windows(self) -> bool:
         return self.platform == "win32"
+
+    @property
+    def supported(self) -> bool:
+        return self.on_windows
+
+    def alias(self, query: str) -> str:
+        """What a window's program is matched against for `query`."""
+        return app_alias(query) or fold(query).removesuffix(".exe")
+
+    def fits(self, app: App, window: dict) -> bool:
+        return bool(app.exe) and fold(window.get("exe") or "") == app.exe
 
     def installed(self, refresh: bool = False) -> list[App]:
         if not self.on_windows:

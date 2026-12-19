@@ -15,11 +15,11 @@
      out\freefall-claude-<version>.mcpb.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.3.0
+  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.4.0
 #>
 param(
   [string] $HostPython = "python",
-  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.3.0",
+  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.4.0",
   [string] $McpbVersion = "2.1.2"
 )
 
@@ -40,7 +40,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Stage "brain\python\python.exe"))) 
 Write-Host "== extension folder"
 if (Test-Path -LiteralPath $Ext) { Remove-Item -LiteralPath $Ext -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Ext "server"), (Join-Path $Ext "runtime") | Out-Null
-$Manifest = [IO.File]::ReadAllText((Join-Path $Src "manifest.json")).Replace("@VERSION@", $Version)
+$Manifest = [IO.File]::ReadAllText((Join-Path $Src "manifest.json")).Replace("@VERSION@", $Version).Replace("@PLATFORM@", "win32")
 [IO.File]::WriteAllText((Join-Path $Ext "manifest.json"), $Manifest, (New-Object Text.UTF8Encoding $false))
 Copy-Item -LiteralPath (Join-Path $Src "server\index.js") -Destination (Join-Path $Ext "server")
 Copy-Item -LiteralPath (Join-Path $Src "icon.png") -Destination $Ext

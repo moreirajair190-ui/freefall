@@ -43,6 +43,19 @@ pub fn from_raw(evtype: u16, detail: u32, sourceid: u16, escape: &[u32], xtest: 
     Some(UserEvent { kind, tag, t })
 }
 
+/// Pointer moves smaller than this (in pixels, on either axis) are hand
+/// tremor or a touchpad's noise, not the user taking over.
+pub const JITTER_PX: i32 = 4;
+
+/// Whether the pointer moved far enough from where the last forwarded move
+/// left it to count as the user's.
+pub fn moved_enough(last: Option<(i16, i16)>, now: (i16, i16)) -> bool {
+    match last {
+        None => true,
+        Some((x, y)) => (now.0 as i32 - x as i32).abs() >= JITTER_PX || (now.1 as i32 - y as i32).abs() >= JITTER_PX,
+    }
+}
+
 /// XTest devices are named "Virtual core XTEST pointer" / "... keyboard".
 pub fn is_xtest_device(name: &str) -> bool {
     name.contains("XTEST")
@@ -178,6 +191,14 @@ impl ChannelMonitor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tremor_is_not_a_takeover() {
+        assert!(moved_enough(None, (10, 10)));
+        assert!(!moved_enough(Some((10, 10)), (12, 13)));
+        assert!(moved_enough(Some((10, 10)), (14, 10)));
+        assert!(moved_enough(Some((10, 10)), (10, 6)));
+    }
+
     use super::*;
 
     #[test]

@@ -16,6 +16,7 @@ from freefall.desktop.supervisor import (
     Scope,
     Supervisor,
     ask_with_client_dialog,
+    client_name,
     client_path,
 )
 
@@ -118,11 +119,22 @@ def test_the_resume_dialog_is_only_on_windows():
     assert asyncio.run(ask_with_client_dialog(["client"], RESUME_QUESTION)) is False
 
 
+def test_the_linux_client_is_found_next_to_the_standalone_python(monkeypatch, tmp_path):
+    """build-mcpb.sh: runtime/brain/python/bin/python3 and runtime/bin/freefall-linux."""
+    monkeypatch.delenv("FREEFALL_DESKTOP_CLIENT", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    (tmp_path / "runtime" / "bin").mkdir(parents=True)
+    (tmp_path / "runtime" / "bin" / "freefall-linux").write_text("")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "runtime" / "brain" / "python" / "bin" / "python3"))
+    assert client_path()[0] == str(tmp_path / "runtime" / "bin" / "freefall-linux")
+    assert client_name("linux") == "freefall-linux" and client_name("win32") == "freefall-windows.exe"
+
+
 def test_the_client_is_found_in_the_runtime(monkeypatch, tmp_path):
     """build-mcpb.ps1: runtime/brain/python/python.exe and runtime/bin/."""
     monkeypatch.delenv("FREEFALL_DESKTOP_CLIENT", raising=False)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "runtime" / "brain" / "python" / "python"))
-    name = "freefall-windows.exe" if sys.platform == "win32" else "freefall-windows"
+    name = client_name()
     assert client_path()[0] == str(tmp_path / "runtime" / "bin" / name)
     monkeypatch.setenv("FREEFALL_DESKTOP_CLIENT", "/x/client")
     assert client_path() == [os.path.normpath("/x/client")]

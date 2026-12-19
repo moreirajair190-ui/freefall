@@ -550,6 +550,9 @@ def test_the_stdio_stream_carries_only_json_rpc(tmp_path):
             "freefall_act",
             "freefall_stop",
             "freefall_selftest",
+            "freefall_open",
+            "freefall_files",
+            "freefall_read",
         ]
     )
     assert tools["freefall_look"]["annotations"]["readOnlyHint"] is True

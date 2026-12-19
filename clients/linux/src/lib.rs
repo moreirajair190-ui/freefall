@@ -38,6 +38,7 @@ pub mod portal;
 pub mod proc;
 pub mod target;
 pub mod windows;
+pub mod winlist;
 
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
@@ -146,6 +147,212 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
+/// Helper commands for Freefall for Claude (`freefall desktop`), run alone.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Helper {
+    /// `--list-windows`: the app windows as JSON on stdout.
+    ListWindows,
+    /// `--dialog TEXT`: a Yes/No question; exit 0 for Yes, 1 for No (or no
+    /// answer within `DIALOG_TIMEOUT_S`), 2 where no dialog can be shown.
+    Dialog(String),
+}
+
+/// A question unanswered this long is a No (the brain waits 60 s).
+pub const DIALOG_TIMEOUT_S: u32 = 55;
+/// The longest question a dialog shows.
+pub const DIALOG_MAX_CHARS: usize = 600;
+pub const DIALOG_TITLE: &str = "Freefall para Claude";
+
+/// `Some` when the arguments ask for a helper (alone: no other flags).
+pub fn helper(args: &[String]) -> Option<Result<Helper, String>> {
+    match args.first().map(String::as_str) {
+        Some("--list-windows") if args.len() == 1 => Some(Ok(Helper::ListWindows)),
+        Some("--list-windows") => Some(Err("--list-windows takes no other arguments".into())),
+        Some("--dialog") => Some(match args {
+            [_, text] if !text.trim().is_empty() => Ok(Helper::Dialog(dialog_text(text))),
+            _ => Err("--dialog takes one non-empty question".into()),
+        }),
+        _ => None,
+    }
+}
+
+/// The question as shown: at most `DIALOG_MAX_CHARS` characters.
+pub fn dialog_text(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= DIALOG_MAX_CHARS {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(DIALOG_MAX_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// What a confirmation dialog says for the brain's `summary`.
+pub fn confirm_text(summary: &str) -> String {
+    dialog_text(&format!(
+        "O Claude quer fazer isto no seu computador:\n\n{}\n\nPermitir? Sem resposta em {} segundos, a resposta é Não.",
+        summary.trim(),
+        DIALOG_TIMEOUT_S
+    ))
+}
+
+/// The dialog programs tried, in order, with their arguments for `text`.
+/// "Não" is the default button: Enter or closing the window answers No.
+pub fn dialog_commands(text: &str) -> Vec<(&'static str, Vec<String>)> {
+    let t = DIALOG_TIMEOUT_S.to_string();
+    vec![
+        (
+            "zenity",
+            vec![
+                "--question".into(),
+                "--no-markup".into(),
+                "--default-cancel".into(),
+                format!("--title={DIALOG_TITLE}"),
+                format!("--text={text}"),
+                "--ok-label=Sim".into(),
+                "--cancel-label=Não".into(),
+                "--width=440".into(),
+                format!("--timeout={t}"),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--title".into(),
+                DIALOG_TITLE.into(),
+                "--warningyesno".into(),
+                text.into(),
+                "--yes-label".into(),
+                "Sim".into(),
+                "--no-label".into(),
+                "Não".into(),
+            ],
+        ),
+    ]
+}
+
+/// What a dialog program's exit means: Some(true) for Yes, Some(false) for
+/// No, Cancel or a timeout (zenity exits 5), None when it could not ask.
+pub fn dialog_answer(code: Option<i32>) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(1) | Some(5) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the locale in effect is UTF-8 (LC_ALL, else LC_CTYPE, else LANG).
+pub fn utf8_locale(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|k| env(k).filter(|v| !v.is_empty()))
+        .is_some_and(|v| {
+            let v = v.to_ascii_lowercase();
+            v.contains("utf-8") || v.contains("utf8")
+        })
+}
+
+/// Ask a Yes/No question with the first dialog program that can show it.
+/// No program, or no answer in time: No.
+pub fn ask(text: &str) -> Option<bool> {
+    for (program, args) in dialog_commands(text) {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(&args);
+        // GLib refuses "Não" from a non-UTF-8 locale (C, POSIX).
+        if !utf8_locale(&|k| std::env::var(k).ok()) {
+            cmd.env("LC_ALL", "C.UTF-8");
+        }
+        let Ok(mut child) = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        // kdialog has no timeout of its own: stop it, a No.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DIALOG_TIMEOUT_S as u64 + 1);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => match dialog_answer(status.code()) {
+                    Some(answer) => return Some(answer),
+                    None => break,
+                },
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(false);
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
+/// The windows as `--list-windows` prints them.
+pub fn windows_json(windows: &[winlist::Listed]) -> String {
+    use freefall_client_core::serde_json::{Value, json};
+    let list: Vec<Value> = windows
+        .iter()
+        .map(|w| {
+            json!({"exe": w.exe, "title": w.title, "pid": w.pid, "class": w.class,
+                   "minimized": w.minimized, "elevated": w.elevated})
+        })
+        .collect();
+    Value::Array(list).to_string()
+}
+
+fn run_helper(h: Helper) -> i32 {
+    match h {
+        Helper::ListWindows => list_windows(),
+        Helper::Dialog(text) => match ask(&text) {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => {
+                eprintln!("no dialog program (zenity or kdialog) could ask");
+                2
+            }
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_windows() -> i32 {
+    match x11::X11::connect() {
+        Ok(x) => {
+            let uid = my_uid();
+            println!("{}", windows_json(&winlist::listed(&x.raw_windows(), uid)));
+            0
+        }
+        Err(err) => {
+            eprintln!("cannot list windows without X11 (on Wayland only XWayland apps show): {err}");
+            2
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn my_uid() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(winlist::uid_from_status)
+        .unwrap_or(u32::MAX)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn list_windows() -> i32 {
+    eprintln!("this helper runs on Linux only");
+    2
+}
+
+/// A bare launch (no request, not staying) only checks the connection.
+pub fn connection_check_only(a: &Args) -> bool {
+    a.text.is_none() && a.stay.is_none()
+}
+
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
@@ -157,8 +364,9 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token: None,
-        // No dialog yet on Linux: confirmations are refused (--confirm ask too).
-        confirmer: None,
+        // --confirm ask: a Yes/No dialog (zenity or kdialog) that defaults
+        // to No; no dialog program is a No.
+        confirmer: Some(Box::new(|summary: &str| ask(&confirm_text(summary)).unwrap_or(false))),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -173,6 +381,14 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match helper(&args) {
+        Some(Ok(h)) => return run_helper(h),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return 2;
+        }
+        None => {}
+    }
     let (args, max_width) = match take_max_width(args) {
         Ok(split) => split,
         Err(e) => {
@@ -194,10 +410,12 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
-    // backend at all (on Wayland that would open the screen-share dialog and
-    // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    // A run without --text (and without --stay) only checks the connection:
+    // it builds no screen backend at all (on Wayland that would open the
+    // screen-share dialog and a PipeWire stream), so the fake ones stand in
+    // and no frame is sent. A staying client captures for real: the brain's
+    // agent drives it.
+    let result = if a.fake || connection_check_only(&a) {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
@@ -377,6 +595,74 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn helpers_run_alone() {
+        assert_eq!(helper(&s(&["--list-windows"])), Some(Ok(Helper::ListWindows)));
+        assert!(matches!(helper(&s(&["--list-windows", "x"])), Some(Err(_))));
+        assert_eq!(
+            helper(&s(&["--dialog", " Retomar? "])),
+            Some(Ok(Helper::Dialog("Retomar?".into())))
+        );
+        assert!(matches!(helper(&s(&["--dialog", "  "])), Some(Err(_))));
+        assert!(matches!(helper(&s(&["--dialog"])), Some(Err(_))));
+        assert_eq!(helper(&s(&["--stay"])), None);
+    }
+
+    #[test]
+    fn a_long_question_is_cut_and_no_is_the_default() {
+        let long = "x".repeat(DIALOG_MAX_CHARS + 50);
+        assert_eq!(dialog_text(&long).chars().count(), DIALOG_MAX_CHARS);
+        let text = confirm_text("enviar o e-mail");
+        assert!(text.contains("enviar o e-mail") && text.contains("55 segundos"));
+        let (program, args) = &dialog_commands("Pergunta?")[0];
+        assert_eq!(*program, "zenity");
+        assert!(args.contains(&"--default-cancel".to_string()));
+        assert!(args.contains(&"--no-markup".to_string()));
+        assert!(args.contains(&"--text=Pergunta?".to_string()));
+        assert_eq!(dialog_answer(Some(0)), Some(true));
+        assert_eq!(dialog_answer(Some(1)), Some(false));
+        assert_eq!(dialog_answer(Some(5)), Some(false), "zenity timed out");
+        assert_eq!(dialog_answer(Some(255)), None);
+        assert_eq!(dialog_answer(None), None);
+    }
+
+    #[test]
+    fn a_dialog_gets_a_utf8_locale() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert!(utf8_locale(&env(&[("LANG", "pt_BR.UTF-8")])));
+        assert!(utf8_locale(&env(&[("LC_ALL", "C.utf8"), ("LANG", "C")])));
+        assert!(!utf8_locale(&env(&[("LC_ALL", "C"), ("LANG", "pt_BR.UTF-8")])));
+        assert!(!utf8_locale(&env(&[])));
+        assert!(utf8_locale(&env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])));
+    }
+
+    #[test]
+    fn staying_captures_for_real() {
+        let parse = |v: &[&str]| runner::parse_args(&s(v)).unwrap();
+        assert!(connection_check_only(&parse(&[])));
+        assert!(!connection_check_only(&parse(&["--text", "hi"])));
+        assert!(!connection_check_only(&parse(&["--stay"])));
+    }
+
+    #[test]
+    fn listed_windows_are_json() {
+        let w = winlist::Listed {
+            exe: "xed".into(),
+            title: "Sem título".into(),
+            pid: 7,
+            minimized: false,
+            elevated: false,
+            class: "Xed".into(),
+        };
+        let v: freefall_client_core::serde_json::Value =
+            freefall_client_core::serde_json::from_str(&windows_json(&[w])).unwrap();
+        assert_eq!(v[0]["exe"], "xed");
+        assert_eq!(v[0]["class"], "Xed");
+        assert_eq!(v[0]["minimized"], false);
     }
 
     #[test]

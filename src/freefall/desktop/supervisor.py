@@ -59,8 +59,8 @@ class Scope:
 
 async def ask_with_client_dialog(client: list[str], question: str) -> bool:
     """The client's native Yes/No dialog (`--dialog TEXT`, exit 0 for Yes).
-    Off Windows, or if the dialog cannot run: no."""
-    if sys.platform != "win32":
+    Off Windows and Linux, or if the dialog cannot run: no."""
+    if sys.platform not in ("win32", "linux"):
         return False
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -326,15 +326,31 @@ def _no_window() -> dict:
     return {}
 
 
+def client_name(platform: str | None = None) -> str:
+    platform = platform or sys.platform
+    if platform == "win32":
+        return "freefall-windows.exe"
+    if platform == "linux":
+        return "freefall-linux"
+    return "freefall-windows"
+
+
 def client_path(explicit: str | None = None) -> list[str]:
     """The client to run: --client, else FREEFALL_DESKTOP_CLIENT, else the
     binary in the extension's runtime/bin."""
     path = explicit or os.environ.get("FREEFALL_DESKTOP_CLIENT")
     if not path:
-        name = "freefall-windows.exe" if sys.platform == "win32" else "freefall-windows"
+        name = client_name()
         here = os.path.dirname(sys.executable)
-        # runtime/brain/python/python.exe -> runtime/bin/freefall-windows.exe
+        # Windows: runtime/brain/python/python.exe -> runtime/bin/freefall-windows.exe
         # (the layout build-mcpb.ps1 makes); runtime/python/ as a fallback.
-        candidates = [os.path.join(here, "..", "..", "bin", name), os.path.join(here, "..", "bin", name)]
+        # Linux: runtime/brain/python/bin/python3 -> runtime/bin/freefall-linux
+        # (build-mcpb.sh).
+        candidates = [
+            os.path.join(here, "..", "..", "bin", name),
+            os.path.join(here, "..", "bin", name),
+            os.path.join(here, "..", "..", "..", "bin", name),
+        ]
+        candidates = [os.path.normpath(c) for c in candidates]
         path = next((c for c in candidates if os.path.isfile(c)), candidates[0])
     return [os.path.normpath(path)]

@@ -9,25 +9,27 @@ separately on 8765 is never touched.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from contextlib import asynccontextmanager
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings as MCPSettings
-from mcp.types import ImageContent, TextContent, ToolAnnotations
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 
 from ..commands import Command, parse_line
 from ..server.dispatch import batch_reason
 from .apps_win import Apps
-from .instructions import INSTRUCTIONS
+from .files import Files
+from .instructions import instructions
 from .settings import MODE_NAMES, Settings
 from .supervisor import ClientFailed, Halted, Scope, Supervisor
 
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
@@ -78,11 +80,19 @@ def line_failed(result: str) -> bool:
 class Desktop:
     """The tools' logic, separate from the MCP wiring so tests can call it."""
 
-    def __init__(self, settings: Settings, supervisor: Supervisor, apps: Apps, log_path: str | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        supervisor: Supervisor,
+        apps: Apps,
+        log_path: str | None = None,
+        files: Files | None = None,
+    ):
         self.settings = settings
         self.sup = supervisor
         self.apps = apps
         self.log_path = log_path
+        self.files = files or Files.for_user()
         self.scope = Scope()  # what look uses when no target was chosen
 
     # --- shared ----------------------------------------------------------
@@ -158,8 +168,8 @@ class Desktop:
     async def list_apps(self, query: str | None = None) -> dict:
         self.sup.touch()
         out: dict = {}
-        if not self.apps.on_windows:
-            out["note"] = "app lists come from Windows; this computer is not running Windows"
+        if not self.apps.supported:
+            out["note"] = "app lists come from Windows or Linux; this computer runs neither"
         try:
             out["windows"] = self.apps.windows()
         except Exception as exc:  # a helper that failed must not break the tool
@@ -168,7 +178,8 @@ class Desktop:
         if query:
             try:
                 out["installed"] = [
-                    dict(name=a.name, app=a.exe, store_app=a.exe is None) for a in self.apps.find(query)
+                    dict(name=a.name, app=a.exe, **({"store_app": a.exe is None} if self.apps.on_windows else {}))
+                    for a in self.apps.find(query)
                 ]
             except Exception as exc:
                 out["installed"] = []
@@ -177,24 +188,38 @@ class Desktop:
 
     async def _bind(self, app: str) -> str:
         """The process name the client binds to for `app`: an open window's
-        program, else an installed app opened now. Off Windows, `app` as given."""
-        if not self.apps.on_windows:
+        program, else an installed app opened now. Where apps cannot be
+        listed, `app` as given."""
+        if not self.apps.supported:
             return app
-        from .apps_win import app_alias, fold
+        from .apps_win import fold
 
-        q = app_alias(app) or fold(app).removesuffix(".exe")
+        q = self.apps.alias(app)
 
-        def open_window(wins):
+        def named(wins):
             for w in wins:
-                if fold(w["exe"]) == q:
+                if fold(w["exe"]) == q or fold(w.get("class") or "") == q:
                     return w
             for w in wins:
                 if q and q in fold(w["title"]):
                     return w
             return None
 
+        def first(wins, pred):
+            visible = [x for x in wins if not x["minimized"]]
+            return next((x for x in visible if pred(x)), None) or next((x for x in wins if pred(x)), None)
+
         before = self.apps.windows()
-        w = open_window([x for x in before if not x["minimized"]]) or open_window(before)
+        w = first(before, lambda x: named([x]) is not None)
+        found = None
+        if w is None:
+            # "bloco de notas" names no window, but the text editor it finds
+            # may already be open: use that window instead of a second one.
+            found = self.apps.find(app)
+            for a in found:
+                w = first(before, lambda x, a=a: self.apps.fits(a, x))
+                if w is not None:
+                    break
         if w is not None:
             if w["elevated"]:
                 raise ValueError(f"{w['exe']} runs as administrator: Freefall cannot act in it")
@@ -204,7 +229,6 @@ class Desktop:
                     "Ask the user to restore it from the taskbar, then try again."
                 )
             return w["exe"]
-        found = self.apps.find(app)
         if not found:
             raise ValueError(f"no open window or installed app matches {app!r}: try freefall_apps")
         chosen = found[0]
@@ -219,9 +243,10 @@ class Desktop:
             wins = [x for x in self.apps.windows() if not x["elevated"]]
             new = [x for x in wins if x["pid"] not in known]
             hit = (
-                next((x for x in new if chosen.exe and fold(x["exe"]) == chosen.exe), None)
+                next((x for x in new if self.apps.fits(chosen, x)), None)
                 or next((x for x in new if fold(chosen.name) in fold(x["title"])), None)
-                or open_window(wins)
+                or named(wins)
+                or next((x for x in wins if self.apps.fits(chosen, x)), None)
                 # One window of a new program and nothing else: the app just
                 # opened, whatever its title says (File Explorer opens as "Início").
                 or (new[0] if len({x["exe"] for x in new}) == 1 else None)
@@ -334,6 +359,56 @@ class Desktop:
         await self.sup.stop_client()
         return dict(stopped=stopped, released=True, mode="dry-run", halted=self.sup.halted)
 
+    async def open(self, target: str) -> list:
+        """A web link in the default browser, or a file or folder in its app."""
+        self.sup.touch()
+        if refused := self.settings.refusal("background"):
+            return self._error("opening links and files acts on the computer. " + refused)
+        try:
+            done = self.files.open(target)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return self._error(str(exc))
+        done["next"] = "it opens in a moment: freefall_target the app (or freefall_apps) to work in it"
+        return [TextContent(type="text", text=json.dumps(done, ensure_ascii=False))]
+
+    async def recent_files(self, folder: str = "downloads", query: str | None = None, limit: int = 20) -> dict:
+        self.sup.touch()
+        try:
+            return self.files.recent(folder, query, limit)
+        except (ValueError, OSError) as exc:
+            return dict(error=str(exc))
+
+    async def read_file(self, path: str, pages: str | None = None) -> list:
+        self.sup.touch()
+        try:
+            got = await asyncio.to_thread(self.files.read, path, pages)
+        except (ValueError, OSError, RuntimeError, zipfile_error()) as exc:
+            return self._error(str(exc))
+        head = dict(name=got["name"], kind=got["kind"])
+        if got["kind"] == "text":
+            head["format"] = got.get("format", "text")
+            return [
+                TextContent(type="text", text=json.dumps(head, ensure_ascii=False)),
+                TextContent(type="text", text=got["text"]),
+            ]
+        if got["kind"] == "image":
+            return [
+                TextContent(type="text", text=json.dumps(head, ensure_ascii=False)),
+                ImageContent(type="image", data=base64.b64encode(got["jpeg"]).decode(), mimeType="image/jpeg"),
+            ]
+        head["note"] = "no text could be pulled out here (a scanned PDF?): the PDF itself follows"
+        return [
+            TextContent(type="text", text=json.dumps(head, ensure_ascii=False)),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri=f"file:///{got['name']}",
+                    mimeType="application/pdf",
+                    blob=base64.b64encode(got["data"]).decode(),
+                ),
+            ),
+        ]
+
     async def selftest(self) -> dict:
         """1. The full screen: the client starts and a frame comes back.
         2. The test app packaged next to the client (Windows): its elements
@@ -342,7 +417,7 @@ class Desktop:
         in background mode without the real mouse. Only the test app is
         touched; it closes afterwards."""
         self.sup.touch()
-        report: dict = dict(version=VERSION, client=self.sup.client[-1], windows=self.apps.on_windows)
+        report: dict = dict(version=VERSION, client=self.sup.client[-1], platform=self.apps.platform)
         if self.sup.halted:
             report["result"] = "halted: Esc was pressed twice"
             return report
@@ -418,6 +493,12 @@ class Desktop:
             await proc.wait()
 
 
+def zipfile_error():
+    import zipfile
+
+    return zipfile.BadZipFile
+
+
 def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
     @asynccontextmanager
     async def lifespan(server):
@@ -429,7 +510,7 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
             await stop_brain()
 
     MCPSettings.model_rebuild()
-    m = FastMCP("freefall", instructions=INSTRUCTIONS, lifespan=lifespan)
+    m = FastMCP("freefall", instructions=instructions(desktop.apps.platform), lifespan=lifespan)
 
     @m.tool(annotations=READ_ONLY)
     async def freefall_status() -> dict:
@@ -467,6 +548,27 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
     async def freefall_stop() -> dict:
         """Cancel what is running, let go of every key and button, and go back to dry-run."""
         return await desktop.stop()
+
+    @m.tool(annotations=CHANGES)
+    async def freefall_open(target: str):
+        """Open a web link (http/https) in the user's default browser, or a file or folder of
+        the home folder in its default app. Faster and surer than clicking through menus.
+        Programs and scripts are never opened."""
+        return await desktop.open(target)
+
+    @m.tool(annotations=READ_ONLY)
+    async def freefall_files(folder: str = "downloads", query: str | None = None, limit: int = 20) -> dict:
+        """Newest files first in a folder of the home folder: downloads, desktop, documents,
+        pictures, music, videos, home, or a path. query keeps names that contain it.
+        Use it to find what was just downloaded or saved."""
+        return await desktop.recent_files(folder, query, limit)
+
+    @m.tool(annotations=READ_ONLY)
+    async def freefall_read(path: str, pages: str | None = None):
+        """Bring a file into the conversation: the text of a PDF, a text or office document
+        (docx, odt, xlsx, pptx...), or an image. pages: "3" or "2-5" for a long PDF.
+        Only files in the user's home folder, never hidden folders."""
+        return await desktop.read_file(path, pages)
 
     @m.tool(annotations=READ_ONLY)
     async def freefall_selftest() -> dict:

@@ -25,6 +25,9 @@ EXPECTED = {
     "freefall_act",
     "freefall_stop",
     "freefall_selftest",
+    "freefall_open",
+    "freefall_files",
+    "freefall_read",
 }
 
 
@@ -62,7 +65,18 @@ async def main(folder: Path) -> int:
             if status["allowed_modes"] != ["dry-run"] or status["confirmations"] is not True:
                 print("the default switches must allow dry-run only, with confirmations on")
                 return 1
-            for args in ({"app": "notepad", "mode": "background"}, {"mode": "drive"}):
+            for args in (
+                {"app": "notepad", "mode": "background"},
+                {"mode": "drive"},
+                {"target": "https://example.com"},
+            ):
+                if "target" in args:
+                    out = text(await s.call_tool("freefall_open", args))
+                    print("open ->", out[:160])
+                    if "error" not in json.loads(out):
+                        print("freefall_open was accepted with actions off; it must be refused")
+                        return 1
+                    continue
                 out = text(await s.call_tool("freefall_target", args))
                 print(args["mode"], "->", out[:160])
                 if "error" not in json.loads(out.split("\n", 1)[0]):
