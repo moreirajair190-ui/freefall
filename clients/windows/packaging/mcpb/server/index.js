@@ -39,7 +39,106 @@ if (!windows) {
   }
 }
 
+// Claude Desktop no Linux inicia as extensões sem as variáveis da sessão
+// gráfica (DISPLAY e as demais): sem elas o cliente não acha a tela ("no
+// graphical session", visto no Linux Mint em 19/12/2026). Elas vêm, nesta
+// ordem, de um processo acima deste (o próprio Claude Desktop), de um
+// processo da sessão do mesmo usuário (cinnamon-session, gnome-shell...) ou,
+// por último, do soquete do X e do barramento padrão. Só as que faltam.
+const SESSION_VARS = [
+  "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+  "XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_DATA_DIRS", "LANG", "LANGUAGE",
+];
+const SESSION_PROCS = [
+  "cinnamon-session", "cinnamon", "gnome-session-binary", "gnome-shell", "xfce4-session",
+  "plasmashell", "ksmserver", "mate-session", "lxqt-session", "budgie-wm", "muffin", "nemo-desktop",
+];
+const readEnviron = (pid) => {
+  try {
+    const out = {};
+    for (const kv of fs.readFileSync(`/proc/${pid}/environ`).toString("utf8").split("\0")) {
+      const i = kv.indexOf("=");
+      if (i > 0) out[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    return out;
+  } catch (_) { return null; }
+};
+const parentOf = (pid) => {
+  try {
+    const s = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return parseInt(s.slice(s.lastIndexOf(")") + 2).split(" ")[1], 10) || 0;
+  } catch (_) { return 0; }
+};
+const ownerOf = (pid) => {
+  try { return fs.statSync(`/proc/${pid}`).uid; } catch (_) { return -1; }
+};
+const graphical = (e) => e && (e.DISPLAY || e.WAYLAND_DISPLAY);
+function sessionEnv() {
+  // 1. Os processos acima deste.
+  let pid = process.ppid;
+  for (let i = 0; i < 16 && pid > 1; i++) {
+    const e = readEnviron(pid);
+    if (graphical(e)) return { from: `processo ${pid} acima da extensão`, env: e };
+    pid = parentOf(pid);
+  }
+  // 2. Um processo da sessão gráfica do mesmo usuário.
+  const uid = process.getuid();
+  let any = null;
+  let pids = [];
+  try { pids = fs.readdirSync("/proc").filter((d) => /^\d+$/.test(d)); } catch (_) {}
+  for (const p of pids) {
+    if (ownerOf(p) !== uid) continue;
+    let comm = "";
+    try { comm = fs.readFileSync(`/proc/${p}/comm`, "utf8").trim(); } catch (_) { continue; }
+    const preferred = SESSION_PROCS.includes(comm);
+    if (!preferred && any && any.bus) continue;
+    const e = readEnviron(p);
+    if (!graphical(e)) continue;
+    if (preferred) return { from: `${comm} (${p})`, env: e };
+    // A program of the session (with its D-Bus, which accessibility needs)
+    // over the X server's own process (which has none).
+    if (!any || (!any.bus && e.DBUS_SESSION_BUS_ADDRESS)) {
+      any = { from: `${comm} (${p})`, env: e, bus: !!e.DBUS_SESSION_BUS_ADDRESS };
+    }
+  }
+  if (any) return any;
+  // 3. O soquete do X e o barramento padrão.
+  const e = {};
+  try {
+    const xs = fs.readdirSync("/tmp/.X11-unix").filter((n) => /^X\d+$/.test(n)).sort();
+    if (xs.length) e.DISPLAY = ":" + xs[0].slice(1);
+  } catch (_) {}
+  const run = `/run/user/${uid}`;
+  if (fs.existsSync(run)) {
+    e.XDG_RUNTIME_DIR = run;
+    if (fs.existsSync(`${run}/bus`)) e.DBUS_SESSION_BUS_ADDRESS = `unix:path=${run}/bus`;
+    const w = (() => { try { return fs.readdirSync(run).find((n) => /^wayland-\d+$/.test(n)); } catch (_) { return null; } })();
+    if (w) e.WAYLAND_DISPLAY = w;
+  }
+  const xa = path.join(os.homedir(), ".Xauthority");
+  if (fs.existsSync(xa)) e.XAUTHORITY = xa;
+  return graphical(e) ? { from: "soquetes da sessão", env: e } : null;
+}
+
 const env = { ...process.env };
+if (!windows && !graphical(env)) {
+  const found = sessionEnv();
+  if (found) {
+    const added = [];
+    for (const k of SESSION_VARS) {
+      if (!env[k] && found.env[k]) { env[k] = found.env[k]; added.push(`${k}=${found.env[k]}`); }
+    }
+    const bus = `/run/user/${process.getuid()}/bus`;
+    if (!env.DBUS_SESSION_BUS_ADDRESS && fs.existsSync(bus)) {
+      env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${bus}`;
+      added.push(`DBUS_SESSION_BUS_ADDRESS=unix:path=${bus}`);
+    }
+    log(`sessão gráfica de ${found.from}: ${added.join(" ")}`);
+  } else {
+    log("nenhuma sessão gráfica encontrada: só as ferramentas de arquivos e links vão funcionar");
+  }
+}
 // Nunca herdados: o cérebro desta extensão cria o próprio token, e o
 // cliente só recebe o dele.
 delete env.FREEFALL_OWNER_TOKEN;

@@ -91,7 +91,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the extension
         shell: pwsh
-        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.4.0
+        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.4.1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-claude-mcpb
@@ -123,7 +123,7 @@ jobs:
         run: |
           xvfb-run -a sh -c 'timeout 60 /usr/bin/python3 -I clients/linux/packaging/overlay/freefall_overlay.py demo'
       - name: Build the extension
-        run: clients/linux/packaging/build-mcpb.sh 0.4.0
+        run: clients/linux/packaging/build-mcpb.sh 0.4.1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-claude-mcpb-linux
