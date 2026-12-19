@@ -19,7 +19,8 @@
       "env": {
         "FREEFALL_DESKTOP_ALLOW_ACTIONS": "${user_config.allow_actions}",
         "FREEFALL_DESKTOP_ALLOW_DRIVE": "${user_config.allow_drive}",
-        "FREEFALL_DESKTOP_CONFIRMATIONS": "${user_config.confirmations}"
+        "FREEFALL_DESKTOP_CONFIRMATIONS": "${user_config.confirmations}",
+        "FREEFALL_DESKTOP_SHOW_BAR": "${user_config.show_bar}"
       }
     }
   },
@@ -40,6 +41,12 @@
       "type": "boolean",
       "title": "Confirmações",
       "description": "Pergunta numa janela no computador antes de enviar, apagar, pagar ou digitar sem saber onde. Sem resposta em 55 segundos, vale Não. Recomendado deixar ligado.",
+      "default": true
+    },
+    "show_bar": {
+      "type": "boolean",
+      "title": "Barra flutuante",
+      "description": "Mostra no alto da tela o que o Claude está fazendo, com o botão Parar (no Linux). Desligada, nada aparece; o Esc duas vezes continua parando tudo.",
       "default": true
     }
   },

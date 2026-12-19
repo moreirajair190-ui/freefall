@@ -34,7 +34,7 @@ for (const f of [python, client]) {
 }
 // Um .mcpb aberto no Linux pode perder o bit de execução.
 if (!windows) {
-  for (const f of [python, client, path.join(root, "bin", "freefall-overlay")]) {
+  for (const f of [python, client]) {
     try { fs.chmodSync(f, 0o755); } catch (_) {}
   }
 }

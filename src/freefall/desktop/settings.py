@@ -10,6 +10,7 @@ from dataclasses import dataclass
 ALLOW_ACTIONS_ENV = "FREEFALL_DESKTOP_ALLOW_ACTIONS"
 ALLOW_DRIVE_ENV = "FREEFALL_DESKTOP_ALLOW_DRIVE"
 CONFIRMATIONS_ENV = "FREEFALL_DESKTOP_CONFIRMATIONS"
+SHOW_BAR_ENV = "FREEFALL_DESKTOP_SHOW_BAR"
 
 MODES = ("dry-run", "background", "drive")
 # How the user sees the modes (the extension's settings speak Portuguese).
@@ -32,6 +33,7 @@ class Settings:
     allow_actions: bool = False  # "Permitir ações reais": Background mode
     allow_drive: bool = False  # "Permitir mouse e teclado reais": Drive mode
     confirmations: bool = True  # ask before sending, deleting, paying...
+    show_bar: bool = True  # the floating bar with Parar (Linux)
 
     @classmethod
     def from_env(cls, env=None) -> Settings:
@@ -41,6 +43,7 @@ class Settings:
             allow_drive=_flag(env.get(ALLOW_DRIVE_ENV), False),
             # Unreadable means on: only an explicit "false" turns them off.
             confirmations=_flag(env.get(CONFIRMATIONS_ENV), True),
+            show_bar=_flag(env.get(SHOW_BAR_ENV), True),
         )
 
     def allowed_modes(self) -> list[str]:

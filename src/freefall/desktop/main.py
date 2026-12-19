@@ -88,6 +88,10 @@ def run(
     argv = client_path(client)
     sup = Supervisor(hub, argv, fake=fake, frame_ms=frame_ms, idle_s=idle_s, log=say, owner_token=owner_token)
     desktop = Desktop(settings, sup, make_apps(argv[-1]), log_path=str(log_path))
+    from .overlay import Overlay, setup
+
+    bar_python, bar_script = setup(argv[-1], settings.show_bar and not fake, say)
+    desktop.bar = Overlay(bar_python, bar_script, on_stop=desktop.stop_by_user, log=say)
     say(
         f"freefall desktop {VERSION}: client {argv[-1]}, modes {settings.allowed_modes()}, "
         f"confirmations {'on' if settings.confirmations else 'off'}"

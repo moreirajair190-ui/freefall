@@ -198,11 +198,17 @@ pub fn confirm_text(summary: &str) -> String {
 
 /// The dialog programs tried, in order, with their arguments for `text`.
 /// "Não" is the default button: Enter or closing the window answers No.
-pub fn dialog_commands(text: &str) -> Vec<(&'static str, Vec<String>)> {
+pub fn dialog_commands(text: &str, overlay: Option<(String, String)>) -> Vec<(String, Vec<String>)> {
     let t = DIALOG_TIMEOUT_S.to_string();
-    vec![
+    let mut out = Vec::new();
+    // Freefall's own card (the floating bar's look), when the extension
+    // found GTK 3 for it: exit 0 Sim, 1 Não or timeout, 2 cannot show.
+    if let Some((python, script)) = overlay {
+        out.push((python, vec!["-I".into(), script, "ask".into(), text.into()]));
+    }
+    out.extend([
         (
-            "zenity",
+            "zenity".to_string(),
             vec![
                 "--question".into(),
                 "--no-markup".into(),
@@ -216,7 +222,7 @@ pub fn dialog_commands(text: &str) -> Vec<(&'static str, Vec<String>)> {
             ],
         ),
         (
-            "kdialog",
+            "kdialog".to_string(),
             vec![
                 "--title".into(),
                 DIALOG_TITLE.into(),
@@ -228,7 +234,16 @@ pub fn dialog_commands(text: &str) -> Vec<(&'static str, Vec<String>)> {
                 "Não".into(),
             ],
         ),
-    ]
+    ]);
+    out
+}
+
+/// The card's program from the extension (`FREEFALL_OVERLAY_PYTHON` and
+/// `FREEFALL_OVERLAY_SCRIPT`), when both are set.
+pub fn overlay_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    let python = env("FREEFALL_OVERLAY_PYTHON").filter(|s| !s.trim().is_empty())?;
+    let script = env("FREEFALL_OVERLAY_SCRIPT").filter(|s| !s.trim().is_empty())?;
+    Some((python, script))
 }
 
 /// What a dialog program's exit means: Some(true) for Yes, Some(false) for
@@ -244,8 +259,8 @@ pub fn dialog_answer(code: Option<i32>) -> Option<bool> {
 /// Ask a Yes/No question with the first dialog program that can show it.
 /// No program, or no answer in time: No.
 pub fn ask(text: &str) -> Option<bool> {
-    for (program, args) in dialog_commands(text) {
-        let mut cmd = std::process::Command::new(program);
+    for (program, args) in dialog_commands(text, overlay_from_env(&|k| std::env::var(k).ok())) {
+        let mut cmd = std::process::Command::new(&program);
         cmd.args(&args);
         // GLib refuses "Não" unless the locale in effect is UTF-8 and
         // installed (LANG=pt_BR.UTF-8 without that locale fails too, seen on
@@ -606,8 +621,8 @@ mod tests {
         assert_eq!(dialog_text(&long).chars().count(), DIALOG_MAX_CHARS);
         let text = confirm_text("enviar o e-mail");
         assert!(text.contains("enviar o e-mail") && text.contains("55 segundos"));
-        let (program, args) = &dialog_commands("Pergunta?")[0];
-        assert_eq!(*program, "zenity");
+        let (program, args) = &dialog_commands("Pergunta?", None)[0];
+        assert_eq!(program, "zenity");
         assert!(args.contains(&"--default-cancel".to_string()));
         assert!(args.contains(&"--no-markup".to_string()));
         assert!(args.contains(&"--text=Pergunta?".to_string()));
@@ -616,6 +631,19 @@ mod tests {
         assert_eq!(dialog_answer(Some(5)), Some(false), "zenity timed out");
         assert_eq!(dialog_answer(Some(255)), None);
         assert_eq!(dialog_answer(None), None);
+        let with_card = dialog_commands(
+            "Pergunta?",
+            Some(("/usr/bin/python3".into(), "/x/freefall_overlay.py".into())),
+        );
+        assert_eq!(with_card[0].0, "/usr/bin/python3");
+        assert_eq!(with_card[0].1, vec!["-I", "/x/freefall_overlay.py", "ask", "Pergunta?"]);
+        assert_eq!(with_card[1].0, "zenity");
+        let env = |k: &str| match k {
+            "FREEFALL_OVERLAY_PYTHON" => Some("/usr/bin/python3".to_string()),
+            "FREEFALL_OVERLAY_SCRIPT" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(overlay_from_env(&env), None);
     }
 
     #[test]

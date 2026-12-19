@@ -8,7 +8,7 @@ It stops after `idle_s` without a call and ends by itself when the brain
 closes its session (Claude Desktop closing the server ends the brain).
 
 Esc twice ends the client and halts the supervisor: nothing starts again
-until the user approves a resume in a Windows dialog. Claude has no way
+until the user approves a resume in a dialog on the computer. Claude has no way
 to answer that dialog.
 """
 
@@ -27,8 +27,8 @@ READY_LINE = "staying: first frame sent, waiting for commands"
 STOPPED_LINE = "stopped: Esc pressed twice"
 
 HALTED_MESSAGE = (
-    "stopped by the user (parado pelo usuário): Esc was pressed twice. Nothing runs until the user "
-    "approves resuming in the Windows dialog."
+    "stopped by the user (parado pelo usuário): Esc twice or Parar on the bar. Nothing runs until the user "
+    "approves resuming in a dialog on the computer."
 )
 # How long a new app-scope client may take to send its first element table.
 # An app without a readable tree just has none: the look shows a picture.

@@ -69,9 +69,8 @@ install -m 0644 "$SRC/server/index.js" "$EXT/server/index.js"
 install -m 0644 "$SRC/icon.png" "$EXT/icon.png"
 install -m 0644 "$ROOT/LICENSE" "$EXT/LICENSE"
 install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$EXT/runtime/bin/freefall-linux"
-if [ -f "$ROOT/clients/linux/packaging/overlay/freefall-overlay" ]; then
-  install -m 0755 "$ROOT/clients/linux/packaging/overlay/freefall-overlay" "$EXT/runtime/bin/freefall-overlay"
-fi
+# The floating bar and the confirmation card (run on the system's Python with GTK 3).
+install -D -m 0644 "$ROOT/clients/linux/packaging/overlay/freefall_overlay.py" "$EXT/runtime/overlay/freefall_overlay.py"
 tar -xzf "$(fetch "$PYTHON")" -C "$EXT/runtime/brain" # extracts python/
 
 echo "3/5 brain and its pinned dependencies (wheels only)"

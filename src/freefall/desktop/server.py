@@ -23,6 +23,7 @@ from ..server.dispatch import batch_reason
 from .apps_win import Apps
 from .files import Files
 from .instructions import instructions
+from .overlay import Overlay, describe
 from .settings import MODE_NAMES, Settings
 from .supervisor import ClientFailed, Halted, Scope, Supervisor
 
@@ -93,6 +94,8 @@ class Desktop:
         self.apps = apps
         self.log_path = log_path
         self.files = files or Files.for_user()
+        # The floating bar; main() gives it a program on Linux with GTK.
+        self.bar = Overlay(None, None)
         self.scope = Scope()  # what look uses when no target was chosen
 
     # --- shared ----------------------------------------------------------
@@ -263,12 +266,16 @@ class Desktop:
             return self._error("background acts inside one app: give app, or use drive for the full screen")
         if self.sup.halted and not await self.sup.resume():
             return self._error(str(Halted()))
+        await self.bar.show("working", f"Abrindo {app}" if app else "Olhando a tela inteira", mode=mode, app=app)
         try:
             bound = await self._bind(app) if app else None
             self.scope = Scope(bound, mode)
             s = await self.sup.ensure(self.scope)
-            return await self._observe(s, _wants_image(image))
+            out = await self._observe(s, _wants_image(image))
+            await self.bar.show("idle", "Pronto", app=bound)
+            return out
         except (Halted, ClientFailed, ValueError, RuntimeError) as exc:
+            await self.bar.show("idle", "Não deu certo")
             return self._error(str(exc))
 
     async def validate(self, s, lines: list[str]) -> list[dict]:
@@ -302,18 +309,24 @@ class Desktop:
         errors = await self.validate(s, lines)
         if errors:
             return self._error("nothing ran: fix these lines", lines=errors)
+        more = f" (+{len(lines) - 1})" if len(lines) > 1 else ""
+        await self.bar.show("working", describe(lines[0]) + more, mode=s.mode, app=self.scope.app)
         self.sup.busy += 1
         try:
             results = await s.call("act", lines=lines)
         except ValueError as exc:
             if self.sup.halted:
+                await self.bar.show("stopped", mode="dry-run")
                 return self._error(str(Halted()))
+            await self.bar.show("idle", "Não deu certo")
             return self._error(str(exc))
         except Exception as exc:
             # The client went away mid-batch (it crashed or was stopped):
             # say so with its own reason, never a raw socket error.
             if self.sup.halted:
+                await self.bar.show("stopped", mode="dry-run")
                 return self._error(str(Halted()))
+            await self.bar.show("idle", "Não deu certo")
             await asyncio.sleep(0.3)  # let its last output arrive
             why = self.sup.last_error or (list(self.sup.errors) or [type(exc).__name__])[-1]
             return self._error(
@@ -325,7 +338,9 @@ class Desktop:
         not_run = [dict(line=i, text=line) for i, line in enumerate(lines, 1) if i > len(results)]
         failed = any(line_failed(r) for r in results) or bool(not_run)
         if self.sup.halted:
+            await self.bar.show("stopped", mode="dry-run")
             return self._error(str(Halted()), results=results, not_run=not_run)
+        await self.bar.show("idle", "Algo não saiu como pedido" if failed else "Pronto")
         after = s.ring.newest()
         if after is not None:
             await s.ring.wait_for(lambda f: f.seq >= after.seq + SETTLE_FRAMES, timeout=SETTLE_S)
@@ -357,7 +372,15 @@ class Desktop:
         app = self.scope.app
         self.scope = Scope(app, "dry-run")
         await self.sup.stop_client()
+        await self.bar.show("stopped", "Parado", mode="dry-run")
         return dict(stopped=stopped, released=True, mode="dry-run", halted=self.sup.halted)
+
+    async def stop_by_user(self) -> None:
+        """Parar on the floating bar: the same as Esc twice. Everything stops
+        and only the user can let Claude go on (a dialog on the computer)."""
+        self.sup.halted = True
+        await self.stop()
+        await self.bar.show("stopped", "Parado por você", mode="dry-run")
 
     async def open(self, target: str) -> list:
         """A web link in the default browser, or a file or folder in its app."""
@@ -368,6 +391,8 @@ class Desktop:
             done = self.files.open(target)
         except (ValueError, RuntimeError, OSError) as exc:
             return self._error(str(exc))
+        short = target if len(target) <= 40 else target[:39] + "…"
+        await self.bar.show("idle", f"Abriu {short}")
         done["next"] = "it opens in a moment: freefall_target the app (or freefall_apps) to work in it"
         return [TextContent(type="text", text=json.dumps(done, ensure_ascii=False))]
 
@@ -380,10 +405,13 @@ class Desktop:
 
     async def read_file(self, path: str, pages: str | None = None) -> list:
         self.sup.touch()
+        name = path.rstrip("/").rsplit("/", 1)[-1]
+        await self.bar.show("working", f"Lendo {name}")
         try:
             got = await asyncio.to_thread(self.files.read, path, pages)
         except (ValueError, OSError, RuntimeError, zipfile_error()) as exc:
             return self._error(str(exc))
+        await self.bar.show("idle", f"Leu {got['name']}")
         head = dict(name=got["name"], kind=got["kind"])
         if got["kind"] == "text":
             head["format"] = got.get("format", "text")
@@ -419,7 +447,7 @@ class Desktop:
         self.sup.touch()
         report: dict = dict(version=VERSION, client=self.sup.client[-1], platform=self.apps.platform)
         if self.sup.halted:
-            report["result"] = "halted: Esc was pressed twice"
+            report["result"] = "halted: stopped by the user (Esc twice or Parar)"
             return report
         before = self.scope
         failed = False
@@ -506,6 +534,7 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
         try:
             yield {}
         finally:
+            await desktop.bar.close()
             await desktop.sup.close()
             await stop_brain()
 
