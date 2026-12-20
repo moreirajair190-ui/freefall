@@ -31,7 +31,7 @@ from .supervisor import ClientFailed, Halted, Scope, Supervisor
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
@@ -144,6 +144,8 @@ class Desktop:
         # The floating bar; main() gives it a program on Linux with GTK.
         self.bar = Overlay(None, None)
         self.scope = Scope()  # what look uses when no target was chosen
+        # Apps that listed no elements even after the wait: not waited for again.
+        self.no_elements: set[str] = set()
 
     # --- shared ----------------------------------------------------------
 
@@ -160,12 +162,15 @@ class Desktop:
         """A look at an app that waits, at most OPEN_WAIT_S, for its first
         elements: newer frames until the list is no longer empty."""
         data = await s.call("look")
+        app = data["target"]
         loop = asyncio.get_running_loop()
-        end = loop.time() + OPEN_WAIT_S
-        while data["target"] and not data["elements"] and loop.time() < end:
+        end = loop.time() + (0.0 if app in self.no_elements else OPEN_WAIT_S)
+        while app and not data["elements"] and loop.time() < end:
             seq = data["seq"]
             await s.ring.wait_for(lambda f, seq=seq: f.seq > seq, timeout=min(0.6, max(0.05, end - loop.time())))
             data = await s.call("look")
+        if app:
+            (self.no_elements.discard if data["elements"] else self.no_elements.add)(app)
         return data
 
     async def _observe(self, s, image: bool | None, note: dict | None = None, data: dict | None = None) -> list:
@@ -195,9 +200,9 @@ class Desktop:
                 )
             else:
                 info["elements_note"] = (
-                    "this app lists no buttons or fields (some apps do not offer them, or the window is still "
-                    "opening: look once more). Without them background mode cannot act here: work from the "
-                    "picture with coordinates and the keyboard, in drive mode."
+                    "this app lists no buttons or fields (browsers and some other apps do not offer them; a "
+                    "window that is still opening will after one more look). Without them only the picture "
+                    "is left: use coordinates and the keyboard, which need drive mode."
                 )
         if note:
             info = {**note, **info}
@@ -495,14 +500,14 @@ class Desktop:
 
     async def read_file(self, path: str, pages: str | None = None) -> list:
         self.sup.touch()
-        web = path.strip().lower().startswith(("http://", "https://"))
+        web = self.files.as_link(path)
         if web and (refused := self.settings.refusal("background")):
             return self._error("reading a web page makes this computer contact a site. " + refused)
-        name = path.strip().split("//", 1)[-1].split("/", 1)[0] if web else path.rstrip("/").rsplit("/", 1)[-1]
+        name = web.split("//", 1)[-1].split("/", 1)[0] if web else path.rstrip("/").rsplit("/", 1)[-1]
         await self.bar.show("working", f"Lendo {name}")
         try:
             if web:
-                got = await asyncio.to_thread(self.files.read_url, path)
+                got = await asyncio.to_thread(self.files.read_url, web, None, pages)
             else:
                 got = await asyncio.to_thread(self.files.read, path, pages)
         except (ValueError, OSError, RuntimeError, zipfile_error()) as exc:
@@ -738,9 +743,11 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
         """Bring a file into the conversation: the text of a PDF, a text or office document
         (docx, odt, xlsx, pptx...), or an image. pages: "3" or "2-5" for a long PDF.
         Only files in the user's home folder, never hidden folders.
-        path may also be an http(s) link: the whole text of that web page at once, with its
-        headings and links, far quicker than screenshots and scrolling. Public pages only
-        (no login, no cookies); a page drawn by scripts comes back thin, with a note."""
+        path may also be a web address ("https://..." or just "site.com.br"): the whole text of
+        that page at once, with its headings and links, far quicker than screenshots and
+        scrolling. Public pages only (no login, no cookies); a page drawn by scripts comes back
+        thin, with a note. A long text comes in parts: the answer's note says which pages value
+        gives the next one."""
         return await desktop.read_file(path, pages)
 
     @m.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))

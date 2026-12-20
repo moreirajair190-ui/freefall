@@ -173,6 +173,11 @@ pub trait Source {
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
+    /// Selection.SelectChild on the parent, for elements that are chosen
+    /// rather than pressed (a notebook's tab has no action).
+    fn select(&mut self, _obj: &ObjRef) -> Result<(), String> {
+        Err("bad_command: the element can not be selected".into())
+    }
     /// EditableText.InsertText at the caret (the end when there is none).
     fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
 }
@@ -217,6 +222,87 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+}
+
+/// A top-level window of the target on the screen (from the display server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopWindow {
+    pub title: String,
+    /// x, y, width, height in screen pixels.
+    pub rect: [i32; 4],
+    /// left, right, top, bottom: the invisible border around the visible
+    /// window (`_GTK_FRAME_EXTENTS`), zero when it has none.
+    pub margins: [i32; 4],
+}
+
+/// Roles of an accessible that is a window of its own.
+pub fn is_window_role(role_name: &str) -> bool {
+    matches!(role_name, "frame" | "window" | "dialog" | "alert" | "file chooser")
+}
+
+/// Whether a toolkit reports no screen positions, only positions inside its
+/// window: GTK 4 answers screen extents with x and y of 0 for every widget
+/// (seen with gnome-calculator on Linux Mint, 19/12/2026: all its buttons
+/// landed in one corner, or outside the picture, and none was listed).
+pub fn window_coordinates_only(toolkit: &str, version: &str) -> bool {
+    toolkit.eq_ignore_ascii_case("gtk")
+        && version
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 4)
+}
+
+/// Where on the screen the window coordinates of an accessible window start:
+/// the top-left of the matching top-level window. `title` and `size` are the
+/// accessible window's name and its width and height. A window of the same
+/// size is the surest match (with or without its invisible border, whose
+/// corner then is the origin), then one of the same title, then the largest.
+pub fn window_origin(title: &str, size: [i32; 2], windows: &[TopWindow]) -> Option<[i32; 2]> {
+    let whole = |w: &TopWindow| [w.rect[2], w.rect[3]] == size;
+    let inner = |w: &TopWindow| {
+        w.margins != [0; 4]
+            && [
+                w.rect[2] - w.margins[0] - w.margins[1],
+                w.rect[3] - w.margins[2] - w.margins[3],
+            ] == size
+    };
+    let named = |w: &TopWindow| !title.is_empty() && w.title == title;
+    let at = |w: &TopWindow| [w.rect[0], w.rect[1]];
+    let inside = |w: &TopWindow| [w.rect[0] + w.margins[0], w.rect[1] + w.margins[2]];
+    let pick = |pred: &dyn Fn(&TopWindow) -> bool| windows.iter().rev().find(|w| pred(w));
+    pick(&|w| named(w) && whole(w))
+        .map(at)
+        .or_else(|| pick(&|w| named(w) && inner(w)).map(inside))
+        .or_else(|| pick(&whole).map(at))
+        .or_else(|| pick(&inner).map(inside))
+        .or_else(|| pick(&named).map(at))
+        .or_else(|| {
+            windows
+                .iter()
+                .max_by_key(|w| w.rect[2] as i64 * w.rect[3] as i64)
+                .map(at)
+        })
+}
+
+/// A cell, row, image or text with no name says nothing and only crowds the
+/// list (Nemo's side bar listed 60 empty cells and cut the files off).
+pub fn says_nothing(norm_role: &str, name: &str, description: &str) -> bool {
+    matches!(norm_role, "cell" | "row" | "image" | "text") && name.trim().is_empty() && description.trim().is_empty()
+}
+
+/// Roles that are pressed or filled in.
+pub fn is_control(norm_role: &str) -> bool {
+    matches!(
+        norm_role,
+        "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox"
+    )
+}
+
+/// The label inside a button says the button's name again: GTK 4 lists
+/// `button "7"` and, under it, `text "7"`.
+pub fn repeats_its_control(norm_role: &str, name: &str, above: Option<&str>) -> bool {
+    matches!(norm_role, "text" | "image") && above.is_some_and(|a| !a.trim().is_empty() && a.trim() == name.trim())
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -273,7 +359,8 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+    /// `above`: the name of the control this node is inside, if any.
+    fn node(&mut self, obj: &ObjRef, depth: usize, above: Option<&str>) -> Option<Accessible> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
             return None;
         }
@@ -291,6 +378,11 @@ impl Walk<'_> {
             .unwrap_or([0, 0, 0, 0]);
         let role_name = if secure {
             "password text".to_string()
+        } else if says_nothing(role(&info.role_name).0, &info.name, &info.description)
+            || repeats_its_control(role(&info.role_name).0, &info.name, above)
+        {
+            // Kept in the tree for what is under it, but not an element.
+            "filler".to_string()
         } else {
             info.role_name.clone()
         };
@@ -326,7 +418,12 @@ impl Walk<'_> {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
-            if let Some(c) = self.node(&child, depth + 1) {
+            let inside = if is_control(norm) {
+                Some(info.name.as_str())
+            } else {
+                above
+            };
+            if let Some(c) = self.node(&child, depth + 1, inside) {
                 a.children.push(c);
             }
         }
@@ -357,7 +454,7 @@ pub fn read_tree(
     };
     let mut roots = Vec::new();
     for app in &apps {
-        if let Some(a) = w.node(app, 0) {
+        if let Some(a) = w.node(app, 0, None) {
             roots.push(to_ax(&a, target));
         }
     }
@@ -383,6 +480,55 @@ pub mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn gtk4_window_coordinates_are_placed_on_the_screen() {
+        assert!(window_coordinates_only("GTK", "4.14.5") && window_coordinates_only("gtk", "5.0"));
+        assert!(!window_coordinates_only("GTK", "3.24.41") && !window_coordinates_only("Qt", "6.4"));
+        assert!(!window_coordinates_only("GTK", ""));
+        let plain = TopWindow {
+            title: "Calculator".into(),
+            rect: [300, 150, 360, 488],
+            margins: [0; 4],
+        };
+        let other = TopWindow {
+            title: "Preferences".into(),
+            rect: [700, 90, 500, 400],
+            margins: [0; 4],
+        };
+        let both = [plain.clone(), other.clone()];
+        assert_eq!(window_origin("Calculator", [360, 488], &both), Some([300, 150]));
+        assert_eq!(window_origin("Preferences", [500, 400], &both), Some([700, 90]));
+        // A title the window manager shows differently: the size decides.
+        assert_eq!(window_origin("Calculadora", [500, 400], &both), Some([700, 90]));
+        // A window with an invisible border whose accessible is the visible part.
+        let shadow = TopWindow {
+            title: "Calculator".into(),
+            rect: [274, 127, 412, 540],
+            margins: [26, 26, 23, 29],
+        };
+        assert_eq!(
+            window_origin("Calculator", [412, 540], std::slice::from_ref(&shadow)),
+            Some([274, 127])
+        );
+        assert_eq!(
+            window_origin("Calculator", [360, 488], std::slice::from_ref(&shadow)),
+            Some([300, 150])
+        );
+        // Nothing fits: the largest window, and no window at all is None.
+        assert_eq!(window_origin("x", [1, 1], &both), Some([700, 90]));
+        assert_eq!(window_origin("x", [1, 1], &[]), None);
+    }
+
+    #[test]
+    fn nameless_cells_rows_images_and_text_are_not_elements() {
+        assert!(says_nothing("cell", "", "") && says_nothing("row", " ", "") && says_nothing("image", "", ""));
+        assert!(!says_nothing("cell", "Documentos", "") && !says_nothing("image", "", "logo"));
+        assert!(!says_nothing("button", "", "") && !says_nothing("field", "", ""));
+        assert_eq!(role("filler").0, "group");
+        assert!(repeats_its_control("text", "7", Some("7")) && !repeats_its_control("text", "7", Some("8")));
+        assert!(!repeats_its_control("text", "7", None) && !repeats_its_control("button", "7", Some("7")));
+    }
 
     #[test]
     fn a_press_is_found_whatever_the_desktop_language() {

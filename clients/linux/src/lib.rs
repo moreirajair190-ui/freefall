@@ -553,6 +553,11 @@ mod linux {
                     })?),
                     None => None,
                 };
+                if let Some(a) = atspi.as_mut() {
+                    // GTK 4 apps only say where a widget is inside its window.
+                    let lister = x11::X11::connect()?;
+                    a.set_windows(Box::new(move |pid| lister.top_windows(pid)));
+                }
                 let capture = x11::X11Capture::new(x, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(x11::XTestInput::new(x11::X11::connect()?)?)

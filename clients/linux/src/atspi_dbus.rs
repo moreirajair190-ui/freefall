@@ -12,7 +12,11 @@ use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
+use std::collections::HashMap;
+
+use crate::atspi::{
+    NodeInfo, ObjRef, Source, TopWindow, is_window_role, press_action_index, window_coordinates_only, window_origin,
+};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -21,6 +25,10 @@ const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
+const SELECTION: &str = "org.a11y.atspi.Selection";
+const APPLICATION: &str = "org.a11y.atspi.Application";
+/// ATSPI_COORD_TYPE_WINDOW.
+const COORD_WINDOW: u32 = 1;
 /// ATSPI_COORD_TYPE_SCREEN.
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
@@ -30,8 +38,16 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }
 
+/// The target's top-level windows on the screen, by process id.
+pub type WindowLister = Box<dyn FnMut(u32) -> Vec<TopWindow>>;
+
 pub struct DbusSource {
     conn: Connection,
+    /// Per connection: whether its toolkit reports window coordinates only.
+    window_only: HashMap<String, bool>,
+    /// Per such connection: the screen origin of the window being walked.
+    origin: HashMap<String, [i32; 2]>,
+    windows: Option<WindowLister>,
 }
 
 impl DbusSource {
@@ -98,7 +114,14 @@ impl DbusSource {
                 .map_err(e)
                 .and_then(|b| b.method_timeout(CALL_TIMEOUT).build().map_err(e));
             match built {
-                Ok(conn) => return Ok(DbusSource { conn }),
+                Ok(conn) => {
+                    return Ok(DbusSource {
+                        conn,
+                        window_only: HashMap::new(),
+                        origin: HashMap::new(),
+                        windows: None,
+                    });
+                }
                 Err(err) => tried.push(format!("accessibility bus from {from}: {err}")),
             }
         }
@@ -134,6 +157,56 @@ impl DbusSource {
     {
         let v: OwnedValue = self.call(dest, path, "org.freedesktop.DBus.Properties", "Get", &(iface, name))?;
         T::try_from(v).map_err(e)
+    }
+
+    /// How to find the target's windows on the screen (X11), for toolkits
+    /// that report positions inside their window only.
+    pub fn set_windows(&mut self, windows: WindowLister) {
+        self.windows = Some(windows);
+    }
+
+    fn window_only(&mut self, bus: &str) -> bool {
+        if let Some(known) = self.window_only.get(bus) {
+            return *known;
+        }
+        let toolkit: String = self.prop(bus, ROOT, APPLICATION, "ToolkitName").unwrap_or_default();
+        let version: String = self.prop(bus, ROOT, APPLICATION, "Version").unwrap_or_default();
+        let only = window_coordinates_only(&toolkit, &version);
+        self.window_only.insert(bus.to_string(), only);
+        only
+    }
+
+    /// Extents on the screen. Toolkits with window coordinates only get the
+    /// origin of the window the object is in: each window accessible sets it
+    /// for what the walk reads under it.
+    fn extents(&mut self, o: &ObjRef, role_name: &str, name: &str) -> Option<[i32; 4]> {
+        let (b, p) = (o.bus.as_str(), o.path.as_str());
+        if !self.window_only(b) {
+            return self
+                .call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+                .ok()
+                .map(|(x, y, w, h)| [x, y, w, h]);
+        }
+        let (x, y, w, h) = self
+            .call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_WINDOW,))
+            .ok()?;
+        // GTK 4 calls its top-level window "application" (the application
+        // root above it has no Component and never gets here).
+        if is_window_role(role_name) || role_name == "application" {
+            let pid = self.pid(b);
+            let windows = match (pid, self.windows.as_mut()) {
+                (Some(pid), Some(list)) => list(pid),
+                _ => Vec::new(),
+            };
+            match window_origin(name, [w, h], &windows) {
+                Some(origin) => self.origin.insert(b.to_string(), origin),
+                None => self.origin.remove(b),
+            };
+        }
+        // Without a known window the position is unknown: no extents, so
+        // the element is not listed at a wrong place.
+        let [ox, oy] = *self.origin.get(b)?;
+        Some([x + ox, y + oy, w, h])
     }
 
     /// Application names for `--private`, with each application's pid.
@@ -177,17 +250,17 @@ impl Source for DbusSource {
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
         let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
+        let role_name: String = self.call(b, p, ACCESSIBLE, "GetRoleName", &())?;
+        let name: String = self.prop(b, p, ACCESSIBLE, "Name").unwrap_or_default();
         let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h])
+            self.extents(o, &role_name, &name)
         } else {
             None
         };
         Ok(NodeInfo {
             role: self.call(b, p, ACCESSIBLE, "GetRole", &())?,
-            role_name: self.call(b, p, ACCESSIBLE, "GetRoleName", &())?,
-            name: self.prop(b, p, ACCESSIBLE, "Name").unwrap_or_default(),
+            role_name,
+            name,
             description: self.prop(b, p, ACCESSIBLE, "Description").unwrap_or_default(),
             states: self.call(b, p, ACCESSIBLE, "GetState", &())?,
             interfaces,
@@ -228,6 +301,20 @@ impl Source for DbusSource {
             Ok(())
         } else {
             Err("bad_command: the action was refused".into())
+        }
+    }
+
+    fn select(&mut self, o: &ObjRef) -> Result<(), String> {
+        let (parent_bus, parent_path): (String, OwnedObjectPath) = self.prop(&o.bus, &o.path, ACCESSIBLE, "Parent")?;
+        let index: i32 = self.call(&o.bus, &o.path, ACCESSIBLE, "GetIndexInParent", &())?;
+        if index < 0 {
+            return Err("bad_command: the element has no place in its parent".into());
+        }
+        let ok: bool = self.call(&parent_bus, parent_path.as_str(), SELECTION, "SelectChild", &(index,))?;
+        if ok {
+            Ok(())
+        } else {
+            Err("bad_command: the selection was refused".into())
         }
     }
 

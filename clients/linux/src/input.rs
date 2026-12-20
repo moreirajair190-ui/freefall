@@ -78,7 +78,7 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
     Ok(out)
 }
 
-pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
+pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N); the pointer and the keyboard need drive mode";
 
 /// Background and dry-run input: posts nothing. Drive mode gets a real backend.
 pub struct ElementsOnly;

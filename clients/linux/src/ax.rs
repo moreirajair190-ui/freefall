@@ -51,7 +51,15 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         .obj
         .clone();
         match action {
-            AxAction::Press => self.src.do_action(&found, &PRESS_ACTIONS).map(|_| "ax-press"),
+            // A tab or a list row is chosen, not pressed: with no press
+            // action it is selected in its parent instead.
+            AxAction::Press => match self.src.do_action(&found, &PRESS_ACTIONS) {
+                Ok(()) => Ok("ax-press"),
+                Err(why) if matches!(element.role.as_str(), "tab" | "row" | "cell" | "menuitem") => {
+                    self.src.select(&found).map(|_| "ax-select").map_err(|_| why)
+                }
+                Err(why) => Err(why),
+            },
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
             AxAction::Insert(text) => self.src.insert_text(&found, text).map(|_| "ax-insert"),
         }

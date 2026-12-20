@@ -28,6 +28,9 @@ MAX_TEXT_CHARS = 120_000
 MAX_LISTED = 40
 MAX_WALKED = 4000
 PDF_MAX_PAGES = 80
+# A long text comes in parts of this size (pages="2" asks for the second):
+# one whole 40 KB file in a single answer is slow to read and rarely needed.
+TEXT_PART_CHARS = 24_000
 
 # Opening these runs code, whatever the user's file associations say.
 RUNS_CODE = {
@@ -59,6 +62,15 @@ FOLDER_KEYS = {
     "music": "XDG_MUSIC_DIR",
     "videos": "XDG_VIDEOS_DIR",
 }
+# What people call those folders, in Portuguese and English.
+FOLDER_NAMES = {
+    "downloads": "downloads", "download": "downloads", "transferencias": "downloads", "baixados": "downloads",
+    "desktop": "desktop", "area de trabalho": "desktop", "mesa": "desktop",
+    "documents": "documents", "documentos": "documents", "docs": "documents",
+    "pictures": "pictures", "imagens": "pictures", "fotos": "pictures", "images": "pictures",
+    "music": "music", "musica": "music", "musicas": "music",
+    "videos": "videos", "video": "videos",
+}  # fmt: skip
 FOLDER_FALLBACK = {
     "downloads": ["Downloads", "Transferências", "Baixados"],
     "desktop": ["Desktop", "Área de Trabalho", "Área de trabalho"],
@@ -99,9 +111,10 @@ class Files:
     def folder(self, name: str) -> Path:
         """A named folder (downloads, desktop, documents, pictures, music,
         videos, home) or a path inside the home folder."""
-        key = name.strip().lower()
-        if key in ("home", "~", "pasta pessoal", "inicio", "início"):
+        key = _plain(name)
+        if key in ("home", "~", "pasta pessoal", "inicio"):
             return self.home
+        key = FOLDER_NAMES.get(key, key)
         if key in FOLDER_KEYS:
             dirs = {}
             cfg = self.home / ".config" / "user-dirs.dirs"
@@ -198,9 +211,9 @@ class Files:
         if ext in IMAGES:
             return dict(kind="image", name=p.name, jpeg=_jpeg(p))
         if ext in (".docx", ".odt", ".pptx", ".odp", ".xlsx", ".ods"):
-            return dict(kind="text", name=p.name, text=_cut(_office_text(p)), format=ext[1:])
+            return _parted(dict(kind="text", name=p.name, format=ext[1:]), _office_text(p), pages)
         if ext in TEXT or _looks_like_text(p):
-            return dict(kind="text", name=p.name, text=_cut(p.read_text(encoding="utf-8", errors="replace")))
+            return _parted(dict(kind="text", name=p.name), p.read_text(encoding="utf-8", errors="replace"), pages)
         raise ValueError(
             f"{p.name}: this kind of file cannot be read here (PDF, text, office documents and images can)"
         )
@@ -228,7 +241,9 @@ class Files:
 
     # --- web pages --------------------------------------------------------
 
-    def read_url(self, url: str, fetch: Callable[[str], tuple[str, str, bytes]] | None = None) -> dict:
+    def read_url(
+        self, url: str, fetch: Callable[[str], tuple[str, str, bytes]] | None = None, pages: str | None = None
+    ) -> dict:
         """The whole text of a public web page (or the text of a PDF or text
         file at a link) in one go: headings, paragraphs, lists and links,
         without scripts or styling. Nothing of the user's browser is used:
@@ -241,7 +256,7 @@ class Files:
             with tempfile.TemporaryDirectory() as tmp:
                 pdf = Path(tmp) / "page.pdf"
                 pdf.write_bytes(body)
-                text = self._pdf_text(pdf, None)
+                text = self._pdf_text(pdf, pages)
             if text is None:
                 raise ValueError("this PDF has no text that can be pulled out here: freefall_open shows it")
             return dict(kind="text", name=name, text=_cut(text), format="pdf", url=final)
@@ -252,7 +267,7 @@ class Files:
             title, text = page_text(raw, final)
         else:
             title, text = "", raw
-        out = dict(kind="text", name=title or name, text=_cut(text), format="web", url=final)
+        out = _parted(dict(kind="text", name=title or name, format="web", url=final), text, pages)
         if len(text.strip()) < PAGE_THIN_CHARS:
             out["note"] = (
                 "this page came with almost no text: it is probably drawn by scripts or needs a login. "
@@ -304,12 +319,34 @@ class Files:
             out["note"] = f"{p.name} already exists and was left as it is"
         return out
 
+    # --- links ------------------------------------------------------------
+
+    def as_link(self, target: str) -> str | None:
+        """`target` as a web address when it is one: an http(s) link, or a
+        bare site name ("hipocratica.com.br", "www.gov.br/saude") that is not
+        a file or folder of the home folder."""
+        target = target.strip()
+        if target.lower().startswith(("http://", "https://")):
+            return target
+        if not _SITE.match(target) or target.startswith(("~", "/", ".")):
+            return None
+        try:
+            if self.inside(target).exists():
+                return None
+        except ValueError:
+            pass
+        last = target.split("/", 1)[0].rsplit(".", 1)[-1].lower()
+        ext = "." + last
+        if ext in TEXT | IMAGES | RUNS_CODE | WRITABLE or last in _FILE_ENDINGS:
+            return None  # "notas.txt", "foto.jpg": a file name, not a site
+        return "https://" + target
+
     # --- open -------------------------------------------------------------
 
     def open(self, target: str) -> dict:
         """Open a web link (http/https) in the default browser, or a file or
         folder of the home folder in its default app."""
-        target = target.strip()
+        target = self.as_link(target.strip()) or target.strip()
         url = urlparse(target)
         if url.scheme in ("http", "https"):
             if not url.netloc:
@@ -342,6 +379,42 @@ class Files:
         else:
             raise RuntimeError("cannot open links or files: xdg-open is not installed")
         (self.launcher or _detach)(argv)
+
+
+_SITE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?::\d{2,5})?(?:[/?#]\S*)?$")
+_FILE_ENDINGS = {"pdf", "docx", "doc", "odt", "xlsx", "xls", "ods", "pptx", "ppt", "odp", "zip", "mp3", "mp4", "mkv"}
+
+
+def _plain(name: str) -> str:
+    """Lower case, no accents, single spaces: "Área  de Trabalho" -> "area de trabalho"."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", name.strip().lower())
+    return " ".join("".join(c for c in text if not unicodedata.combining(c)).split())
+
+
+def _parted(head: dict, text: str, pages: str | None) -> dict:
+    """`head` with `text`, or with the part of it `pages` asks for when it is
+    longer than TEXT_PART_CHARS (parts end at a line break when one is near)."""
+    if len(text) <= TEXT_PART_CHARS:
+        return dict(head, text=text)
+    parts: list[str] = []
+    rest = text
+    while rest:
+        cut = len(rest)
+        if cut > TEXT_PART_CHARS:
+            cut = rest.rfind("\n", TEXT_PART_CHARS // 2, TEXT_PART_CHARS) + 1 or TEXT_PART_CHARS
+        parts.append(rest[:cut])
+        rest = rest[cut:]
+    first, last = _page_range(pages)
+    first = min(first, len(parts))
+    last = min(max(first, last if pages else first), len(parts), first + 4)
+    out = dict(head, text="".join(parts[first - 1 : last]))
+    shown = f"part {first}" if first == last else f"parts {first}-{last}"
+    out["note"] = f"{shown} of {len(parts)} ({len(text)} characters in all)" + (
+        f': pages="{last + 1}" gives the next part' if last < len(parts) else ""
+    )
+    return out
 
 
 def check_public(host: str, resolve=socket.getaddrinfo) -> None:
@@ -424,6 +497,11 @@ class _PageText(html.parser.HTMLParser):
         "address", "fieldset", "hr", "br",
     }  # fmt: skip
 
+    # Put where an inline element ends: a space when it would otherwise glue
+    # two words or two sentences together ("LME Online" + "lme.site.br").
+    SEAM = "\x00"
+    INLINE = {"span", "strong", "b", "em", "i", "small", "code", "label", "button", "time", "cite", "mark", "u"}
+
     def __init__(self, base: str):
         super().__init__(convert_charrefs=True)
         self.base = base
@@ -439,6 +517,14 @@ class _PageText(html.parser.HTMLParser):
         # Hidden parts are dropped, but only for tags that are always closed:
         # a <p hidden> or <li hidden> may have no end tag to stop at.
         closed = tag not in ("p", "li", "td", "th", "tr", "dt", "dd", "option")
+        if a.get("data-cfemail") and tag not in ("br", "hr", "img", "input", "meta", "link"):
+            # Cloudflare hides addresses from robots as "[email protected]".
+            mail = cf_email(a["data-cfemail"])
+            if mail:
+                if not self.skip:
+                    self.out.append(mail)
+                self.skip += 1
+                return
         if tag in self.SKIP or (closed and ("hidden" in a or a.get("aria-hidden") == "true")):
             if tag not in ("br", "hr", "img", "input", "meta", "link"):
                 self.skip += 1
@@ -456,7 +542,10 @@ class _PageText(html.parser.HTMLParser):
         elif tag in self.BLOCK:
             self.out.append("\n")
         elif tag == "a" and a.get("href") and not a["href"].startswith(("#", "javascript:")):
-            self.link, self.link_at = urljoin(self.base, a["href"]), len(self.out)
+            href = urljoin(self.base, a["href"])
+            if "/cdn-cgi/l/email-protection#" in href:
+                href = "mailto:" + (cf_email(href.rsplit("#", 1)[-1]) or "")
+            self.link, self.link_at = href, len(self.out)
             self.out.append("[")
         elif tag == "img" and a.get("alt"):
             self.out.append(f"[imagem: {a['alt'].strip()}] ")
@@ -473,11 +562,17 @@ class _PageText(html.parser.HTMLParser):
         if tag == "title":
             self.in_title = False
         elif tag == "a" and self.link is not None:
-            label = "".join(self.out[self.link_at + 1 :]).strip()
+            label = " ".join(_seams("".join(self.out[self.link_at + 1 :])).split())
             del self.out[self.link_at :]
-            if label:
-                self.out.append(f"[{' '.join(label.split())}]({self.link}) ")
+            if re.fullmatch(r"\[imagem: [^\]]*\]", label):
+                label = label[1:-1]  # a picture that is a link: one pair of brackets
+            if label == self.link.removeprefix("mailto:"):
+                self.out.append(label + " ")
+            elif label:
+                self.out.append(f"[{label}]({self.link}) ")
             self.link = None
+        elif tag in self.INLINE:
+            self.out.append(self.SEAM)
         elif tag in self.BLOCK or tag in ("h1", "h2", "h3", "h4", "h5", "h6", "li"):
             self.out.append("\n")
 
@@ -485,7 +580,8 @@ class _PageText(html.parser.HTMLParser):
         if self.in_title:
             self.title += data
         elif not self.skip:
-            self.out.append(data)
+            # A line break in the source is only a space on the page.
+            self.out.append(re.sub(r"\s+", " ", data))
 
 
 def page_text(source: str, base: str) -> tuple[str, str]:
@@ -496,13 +592,52 @@ def page_text(source: str, base: str) -> tuple[str, str]:
         parser.close()
     except Exception:  # broken markup: keep what was read
         pass
-    text = "".join(parser.out).replace("\xa0", " ")
-    lines = [" ".join(line.split()) for line in text.splitlines()]
+    text = _seams("".join(parser.out)).replace("\xa0", " ")
+    # One space per gap, and none left before the mark that follows a link.
+    lines = [re.sub(r" ([.,;!?])(?= |$)", r"\1", " ".join(line.split())) for line in text.splitlines()]
     kept: list[str] = []
     for line in lines:
+        if re.fullmatch(r"#{1,6}", line):
+            continue  # a heading with no words (a logo)
+        if line and kept and re.fullmatch(r"(#{1,6}|-)", kept[-1].strip() or "x"):
+            kept[-1] = f"{kept[-1].strip()} {line}"  # "- " or "## " and its text on the next line
+            continue
+        if not line and kept and re.fullmatch(r"(#{1,6}|-)", kept[-1]):
+            continue
         if line or (kept and kept[-1]):
             kept.append(line)
-    return " ".join(parser.title.split()), "\n".join(kept).strip()
+    # No empty line between the items of one list.
+    out: list[str] = []
+    for i, line in enumerate(kept):
+        if not line and 0 < i < len(kept) - 1:
+            before, after = kept[i - 1], kept[i + 1]
+            if (before.startswith("- ") and after.startswith("- ")) or (
+                before.startswith("| ") and after.startswith("| ")
+            ):
+                continue
+        # A heading that is only a picture is a logo, not a title.
+        out.append(re.sub(r"^#{1,6} (\[imagem: [^\]]*\]\(\S+\))$", r"\1", line))
+    return " ".join(parser.title.split()), "\n".join(out).strip()
+
+
+def _seams(text: str) -> str:
+    """Each inline seam becomes a space where two words, or a sentence and
+    the next word, would otherwise touch; elsewhere it disappears."""
+    seam = _PageText.SEAM
+    text = re.sub(f"(?<=[^\\W\\d_]){seam}+(?=[^\\W\\d_])", " ", text)
+    text = re.sub(f"(?<=[.!?:;]){seam}+(?=[^\\W_])", " ", text)
+    return text.replace(seam, "")
+
+
+def cf_email(code: str) -> str | None:
+    """The address behind Cloudflare's e-mail protection: hex bytes, the
+    first is the key the others are XORed with."""
+    try:
+        raw = bytes.fromhex(code.strip())
+        text = bytes(b ^ raw[0] for b in raw[1:]).decode("utf-8")
+    except (ValueError, IndexError):
+        return None
+    return text if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text) else None
 
 
 def _detach(argv: list[str]) -> None:

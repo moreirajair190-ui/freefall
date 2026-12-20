@@ -39,6 +39,7 @@ from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
+from ..elements import MAX_TEXT as ELEMENT_TEXT_CHARS
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
@@ -1769,7 +1770,9 @@ class Session:
                     label=self.status,
                     mode=self.mode,
                     target=self.target_app,
-                    elements=table.lines() if table is not None else [],
+                    # The outside agent reads documents through these lines:
+                    # a field shows all the text the table kept, not 60 characters.
+                    elements=table.lines(value_chars=ELEMENT_TEXT_CHARS) if table is not None else [],
                     truncated=bool(table is not None and table.truncated),
                 )
             case "tasks":

@@ -103,7 +103,9 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
-    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS) -> list[str]:
+    def lines(
+        self, space: str = "pixels", limit: int = MAX_ELEMENTS, value_chars: int = PROMPT_VALUE_CHARS
+    ) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
         The point is the element's centre in the coordinate space the model
@@ -120,7 +122,7 @@ class ElementTable:
                 line += " " + quote(name[:PROMPT_VALUE_CHARS])
             value = el.get("value")
             if value and value != name:
-                line += " = " + quote(value[:PROMPT_VALUE_CHARS])
+                line += " = " + quote(value[:value_chars])
             if el.get("enabled") is False:
                 line += " (disabled)"
             if el.get("layer"):

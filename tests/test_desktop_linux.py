@@ -427,3 +427,59 @@ def test_read_url_gives_the_text_and_says_when_a_page_is_thin(tmp_path):
     assert "scripts" in thin["note"]
     with pytest.raises(ValueError, match="not a page"):
         files.read_url("https://x.example/a.zip", lambda url: (url, "application/zip", b"PK"))
+
+
+def test_page_text_keeps_words_apart_and_reads_what_sites_hide():
+    from freefall.desktop.files import cf_email, page_text
+
+    def hidden(address, key=42):
+        return bytes([key] + [c ^ key for c in address.encode()]).hex()
+
+    code = hidden("contato@hipocratica.com.br")
+    page = f"""<html><body><h1><a href="/"><img alt="Hipocrática"></a></h1>
+    <h2><span>Facilitamos o caminho do cuidado.</span><span>Menos burocracia.</span></h2>
+    <ul><li><strong>LME Online</strong><span>lme.hipocratica.com.br</span><p>Laudo.</p></li><li><p>Segundo</p></li></ul>
+    <p>H<sub>2</sub>O e CO<span>2</span>; escreva para
+    <a href="/cdn-cgi/l/email-protection#{code}"><span class="__cf_email__" data-cfemail="{code}">[email&#160;protected]</span></a>.</p>
+    <table><tr><th>Onde</th><th>O que</th></tr><tr><td>LME</td><td>Dados</td></tr></table></body></html>"""
+    text = page_text(page, "https://hipocratica.com.br/")[1]
+    assert text.startswith("[imagem: Hipocrática](https://hipocratica.com.br/)")
+    assert "## Facilitamos o caminho do cuidado. Menos burocracia." in text
+    assert "- LME Online lme.hipocratica.com.br" in text and "\n- Segundo" in text
+    assert "H2O e CO2; escreva para contato@hipocratica.com.br" in text and "protected" not in text
+    assert "| Onde | O que\n| LME | Dados" in text
+    assert "\n#\n" not in text and "[[" not in text
+    assert cf_email(code) == "contato@hipocratica.com.br" and cf_email("zz") is None and cf_email("2a") is None
+
+
+def test_site_names_folders_in_portuguese_and_long_texts(tmp_path):
+    from freefall.desktop.files import TEXT_PART_CHARS, Files
+
+    (tmp_path / "Documentos").mkdir()
+    (tmp_path / "Área de trabalho").mkdir()
+    (tmp_path / "site.com.br").write_text("um arquivo com nome de site")
+    files = Files(tmp_path, platform="linux")
+    assert files.as_link("hipocratica.com.br") == "https://hipocratica.com.br"
+    assert files.as_link("www.gov.br/saude?x=1") == "https://www.gov.br/saude?x=1"
+    assert files.as_link("http://a.example/x") == "http://a.example/x"
+    for not_a_site in (
+        "notas.txt",
+        "relatorio.final.docx",
+        "Documentos/a.pdf",
+        "~/x.com",
+        "localhost",
+        "site.com.br",
+        "a b.com",
+    ):
+        assert files.as_link(not_a_site) is None, not_a_site
+    assert files.folder("documentos") == files.folder("Documents") == tmp_path / "Documentos"
+    assert files.folder("ÁREA DE TRABALHO") == files.folder("desktop") == tmp_path / "Área de trabalho"
+    long = tmp_path / "Documentos" / "longo.txt"
+    long.write_text("linha de texto\n" * 5000, encoding="utf-8")
+    first = files.read(str(long))
+    assert len(first["text"]) <= TEXT_PART_CHARS and first["text"].endswith("\n")
+    assert first["note"].startswith("part 1 of 4") and 'pages="2"' in first["note"]
+    last = files.read(str(long), "4")
+    assert last["note"].startswith("part 4 of 4") and "next" not in last["note"]
+    assert "".join(files.read(str(long), str(n))["text"] for n in range(1, 5)) == long.read_text(encoding="utf-8")
+    assert "note" not in files.read(str(tmp_path / "site.com.br"))

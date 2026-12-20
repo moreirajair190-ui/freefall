@@ -574,11 +574,15 @@ def test_the_first_look_of_an_app_waits_for_its_window_to_draw(tmp_path):
 def test_read_takes_a_link_and_needs_the_users_switch(tmp_path):
     async def run():
         async with desktop(tmp_path) as d:
-            d.files.read_url = lambda url: dict(kind="text", name="Hipocrática", text="# Olá", format="web", url=url)
+            d.files.read_url = lambda url, fetch=None, pages=None: dict(
+                kind="text", name="Hipocrática", text="# Olá", format="web", url=url
+            )
             out = await d.read_file("https://hipocratica.com.br")
             assert text_of(out)["url"] == "https://hipocratica.com.br" and out[1].text == "# Olá"
+            # A bare site name is a link too.
+            assert text_of(await d.read_file("hipocratica.com.br"))["url"] == "https://hipocratica.com.br"
         async with desktop(tmp_path, settings=Settings()) as d:
-            d.files.read_url = lambda url: pytest.fail("must not fetch")
+            d.files.read_url = lambda *a, **k: pytest.fail("must not fetch")
             assert "Permitir ações reais" in text_of(await d.read_file("https://hipocratica.com.br"))["error"]
 
     asyncio.run(run())

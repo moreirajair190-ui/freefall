@@ -18,7 +18,7 @@
 # Output: .scratch/mcpb-linux/freefall-claude-linux-<version>.mcpb
 set -euo pipefail
 
-VERSION=${1:-0.6.0}
+VERSION=${1:-0.7.0}
 if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
   echo "bad version: $VERSION" >&2
   exit 2

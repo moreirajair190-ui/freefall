@@ -195,6 +195,54 @@ impl X11 {
             .collect()
     }
 
+    /// The viewable top-level windows of process `pid`, for placing the
+    /// elements of toolkits that only report window coordinates (GTK 4).
+    pub fn top_windows(&self, pid: u32) -> Vec<crate::atspi::TopWindow> {
+        let intern = |name: &[u8]| -> u32 {
+            self.conn
+                .intern_atom(false, name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+                .unwrap_or(0)
+        };
+        let net_wm_name = intern(b"_NET_WM_NAME");
+        let utf8 = intern(b"UTF8_STRING");
+        let gtk_extents = intern(b"_GTK_FRAME_EXTENTS");
+        let bytes = |w: Window, prop: u32, kind: u32| -> Vec<u8> {
+            self.conn
+                .get_property(false, w, prop, kind, 0, 1024)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.value)
+                .unwrap_or_default()
+        };
+        self.list()
+            .into_iter()
+            .filter(|w| w.pid == Some(pid) && w.viewable && !w.hidden)
+            .map(|w| {
+                let mut title = String::from_utf8_lossy(&bytes(w.id, net_wm_name, utf8)).into_owned();
+                if title.is_empty() {
+                    title = String::from_utf8_lossy(&bytes(w.id, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
+                        .into_owned();
+                }
+                // left, right, top, bottom: the invisible border (shadow) of
+                // a window that draws its own frame.
+                let e = self.prop32(w.id, gtk_extents, AtomEnum::CARDINAL, 4);
+                let margins = if e.len() == 4 {
+                    [e[0] as i32, e[1] as i32, e[2] as i32, e[3] as i32]
+                } else {
+                    [0; 4]
+                };
+                crate::atspi::TopWindow {
+                    title,
+                    rect: w.rect,
+                    margins,
+                }
+            })
+            .collect()
+    }
+
     /// Monitors from RandR, primary first; the whole screen without RandR.
     pub fn monitors(&self) -> Vec<[f64; 4]> {
         let mut out: Vec<(bool, [f64; 4])> = self

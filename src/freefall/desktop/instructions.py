@@ -13,7 +13,7 @@ import sys
 _HEAD = """Freefall lets you see and operate this {system} computer for the user.
 
 Choose the shortest path. Before clicking through any app, ask yourself whether a direct tool does the job:
-- What a web page says: freefall_read with its link returns the whole page as text at once (headings, text, links), with no screenshot and no scrolling. Use it whenever the question is about a public page's content. It sees no login and runs no scripts: if the answer has a `note` that the page came thin, look at the screen instead.
+- What a web page says: freefall_read with its address (a full link or just "site.com.br") returns the whole page as text at once (headings, text, links), with no screenshot and no scrolling. Use it whenever the question is about a public page's content. It sees no login and runs no scripts: if the answer has a `note` that the page came thin, look at the screen instead.
 - A web page for the user to see: freefall_open with the link opens it in the user's browser. For work inside web pages (reading, forms, sites with a login), Claude in Chrome is faster and surer when it is connected in this conversation: use it, and keep Freefall for desktop apps.
 - A file or folder: freefall_open with its path opens it in its app. freefall_files finds the newest files (what was just downloaded or saved): never hunt for them in a file manager.
 - Bring a file into the conversation (a PDF, a document, an image): freefall_read. When the user asks to "send it to the chat", read it and answer about it here.
@@ -67,6 +67,7 @@ _LINUX = """- To open an app, prefer freefall_target with its name: it opens the
 - Freefall works with visible windows only: if an app is minimized, ask the user to restore it.
 - In drive, Claude Desktop's own window may cover the panel and other apps: look before clicking near the edges. On Linux Mint the panel with the menu is at the bottom; cmd (the Super key) pressed alone opens the menu, then type the app's name and press return.
 - Shortcuts use ctrl. Use app menus by keyboard (the item's shortcut, or alt and the underlined letter, or F10 then the arrow keys).
+- In background on Linux only elements act: press #N (buttons, check boxes, tabs, list rows) and type #N "text". Clicks by coordinates, key presses and focus #N need drive mode; do not send them in background.
 - Chromium and Electron apps (Chrome, VS Code, Slack) may list few elements: in Chrome, freefall_open and the keyboard (ctrl+l for the address bar, ctrl+t, ctrl+w, ctrl+f) work better than clicking.
 - Paths look like /home/user/Documentos/file.txt; ~ is the home folder. Folder names follow the system language (Downloads may be "Transferências" or "Downloads"): freefall_files knows which."""
 
