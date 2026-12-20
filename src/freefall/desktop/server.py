@@ -31,11 +31,15 @@ from .supervisor import ClientFailed, Halted, Scope, Supervisor
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
 SETTLE_FRAMES = 2
+# A window that just opened draws and lists its elements a moment later: the
+# first look of an app waits this long for them (xed on Linux Mint showed a
+# black picture and no elements on the first look, 19/12/2026).
+OPEN_WAIT_S = 3.0
 MAX_LINES = 40
 # How many of the client's latest output lines freefall_status shows.
 STATUS_LINES = 30
@@ -152,8 +156,20 @@ class Desktop:
             self.scope = Scope()
             raise
 
-    async def _observe(self, s, image: bool | None, note: dict | None = None) -> list:
+    async def _settled_look(self, s) -> dict:
+        """A look at an app that waits, at most OPEN_WAIT_S, for its first
+        elements: newer frames until the list is no longer empty."""
         data = await s.call("look")
+        loop = asyncio.get_running_loop()
+        end = loop.time() + OPEN_WAIT_S
+        while data["target"] and not data["elements"] and loop.time() < end:
+            seq = data["seq"]
+            await s.ring.wait_for(lambda f, seq=seq: f.seq > seq, timeout=min(0.6, max(0.05, end - loop.time())))
+            data = await s.call("look")
+        return data
+
+    async def _observe(self, s, image: bool | None, note: dict | None = None, data: dict | None = None) -> list:
+        data = data or await s.call("look")
         elements = data["elements"]
         if image is None:
             # Elements are text and fast; a picture when there are none
@@ -329,7 +345,7 @@ class Desktop:
             bound = await self._bind(app) if app else None
             self.scope = Scope(bound, mode)
             s = await self.sup.ensure(self.scope)
-            out = await self._observe(s, _wants_image(image))
+            out = await self._observe(s, _wants_image(image), data=await self._settled_look(s) if bound else None)
             await self.bar.show("idle", "Pronto", app=bound)
             return out
         except (Halted, ClientFailed, ValueError, RuntimeError) as exc:
@@ -479,14 +495,23 @@ class Desktop:
 
     async def read_file(self, path: str, pages: str | None = None) -> list:
         self.sup.touch()
-        name = path.rstrip("/").rsplit("/", 1)[-1]
+        web = path.strip().lower().startswith(("http://", "https://"))
+        if web and (refused := self.settings.refusal("background")):
+            return self._error("reading a web page makes this computer contact a site. " + refused)
+        name = path.strip().split("//", 1)[-1].split("/", 1)[0] if web else path.rstrip("/").rsplit("/", 1)[-1]
         await self.bar.show("working", f"Lendo {name}")
         try:
-            got = await asyncio.to_thread(self.files.read, path, pages)
+            if web:
+                got = await asyncio.to_thread(self.files.read_url, path)
+            else:
+                got = await asyncio.to_thread(self.files.read, path, pages)
         except (ValueError, OSError, RuntimeError, zipfile_error()) as exc:
             return self._error(str(exc))
         await self.bar.show("idle", f"Leu {got['name']}")
         head = dict(name=got["name"], kind=got["kind"])
+        for key in ("url", "note"):
+            if key in got:
+                head[key] = got[key]
         if got["kind"] == "text":
             head["format"] = got.get("format", "text")
             return [
@@ -712,7 +737,10 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
     async def freefall_read(path: str, pages: str | None = None):
         """Bring a file into the conversation: the text of a PDF, a text or office document
         (docx, odt, xlsx, pptx...), or an image. pages: "3" or "2-5" for a long PDF.
-        Only files in the user's home folder, never hidden folders."""
+        Only files in the user's home folder, never hidden folders.
+        path may also be an http(s) link: the whole text of that web page at once, with its
+        headings and links, far quicker than screenshots and scrolling. Public pages only
+        (no login, no cookies); a page drawn by scripts comes back thin, with a note."""
         return await desktop.read_file(path, pages)
 
     @m.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))

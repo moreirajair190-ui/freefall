@@ -22,7 +22,10 @@ from typing import Awaitable, Callable
 PYTHON_ENV = "FREEFALL_OVERLAY_PYTHON"
 SCRIPT_ENV = "FREEFALL_OVERLAY_SCRIPT"
 SCRIPT_NAME = "freefall_overlay.py"
-PROBE = "import gi; gi.require_version('Gtk', '3.0'); gi.require_foreign('cairo'); from gi.repository import Gtk"
+PROBE = (
+    "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('PangoCairo', '1.0'); "
+    "gi.require_foreign('cairo'); import cairo; from gi.repository import Gtk, PangoCairo"
+)
 CANDIDATES = [f"/usr/bin/python3.{n}" for n in range(14, 9, -1)]
 
 

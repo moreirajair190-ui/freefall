@@ -6,13 +6,15 @@ Ubuntu and Debian desktops they come with the system), never the brain's
 Python.
 
     freefall_overlay.py bar
-        A pill at the top of the screen that shows what Claude is doing.
+        A small floating capsule that shows what Claude is doing. The user
+        drags it anywhere (the place is remembered); after a moment with
+        nothing to say it shrinks to a dot, then fades out.
         Reads one JSON object per line on stdin:
           {"state": "working"|"idle"|"confirm"|"stopped"|"off",
            "mode": "dry-run"|"background"|"drive", "app": "xed",
            "text": "Digitando no Editor de texto"}
-        Writes "stop" on stdout when the user presses Parar. It never takes
-        the keyboard focus, so it never gets in the way of typing.
+        Writes "stop" on stdout when the user presses the stop button. It
+        never takes the keyboard focus, so it never gets in the way of typing.
 
     freefall_overlay.py ask TEXT
         A card with the question, Não (the default: Enter and Esc answer
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import time
 import warnings
@@ -38,14 +41,18 @@ try:
 
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
-    gi.require_foreign("cairo")  # the orb is drawn with cairo (python3-gi-cairo)
-    from gi.repository import Gdk, GLib, Gtk, Pango
+    gi.require_version("PangoCairo", "1.0")
+    gi.require_foreign("cairo")  # the capsule is drawn with cairo (python3-gi-cairo)
+    import cairo
+    from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 except (ImportError, ValueError) as exc:  # no PyGObject / GTK 3 here
     print(f"freefall-overlay: GTK 3 is not available: {exc}", file=sys.stderr)
     sys.exit(2)
 
 ASK_TIMEOUT_S = 55
-IDLE_HIDE_S = 12.0
+# With nothing new to say the capsule shrinks to its dot, then fades out.
+IDLE_SHRINK_S = 3.5
+IDLE_HIDE_S = 14.0
 TITLE = "Freefall para Claude"
 
 MODE_NAMES = {"dry-run": "Teste", "background": "Segundo plano", "drive": "Mouse real"}
@@ -58,33 +65,12 @@ COLORS = {
 }
 
 CSS = b"""
-.ff-pill {
-  background-color: rgba(28, 26, 24, 0.92);
-  border-radius: 26px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  padding: 6px 8px 6px 10px;
-}
 .ff-card {
   background-color: rgba(28, 26, 24, 0.96);
   border-radius: 22px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   padding: 20px 22px 18px 22px;
 }
-.ff-title { color: rgba(255, 255, 255, 0.62); font-size: 10.5px; font-weight: 600; letter-spacing: 0.4px; }
-.ff-text { color: #f6f1ea; font-size: 13px; font-weight: 600; }
-.ff-chip {
-  color: #1c1a18; background-color: #e9c46a; border-radius: 9px;
-  padding: 1px 8px; font-size: 10px; font-weight: 700;
-}
-.ff-chip.drive { background-color: #f4a261; }
-.ff-chip.dry-run { background-color: #a8dadc; }
-.ff-stop {
-  color: #fff; background-image: none; background-color: #c8553d;
-  border: none; border-radius: 16px; padding: 4px 14px; font-weight: 700; font-size: 12px;
-  box-shadow: none; text-shadow: none;
-}
-.ff-stop:hover { background-color: #d9664d; }
-.ff-stop:disabled { background-color: rgba(255, 255, 255, 0.10); color: rgba(255, 255, 255, 0.45); }
 .ff-question { color: #f6f1ea; font-size: 14px; }
 .ff-heading { color: #ffffff; font-size: 16px; font-weight: 700; }
 .ff-no, .ff-yes {
@@ -133,8 +119,54 @@ def transparent(win: Gtk.Window) -> None:
     win.connect("draw", clear)
 
 
-class Orb(Gtk.DrawingArea):
+def ease(current: float, target: float, dt: float, speed: float = 14.0) -> float:
+    """Move `current` toward `target`, fast at first and soft at the end,
+    the same at any frame rate."""
+    if abs(target - current) < 0.002:
+        return target
+    return current + (target - current) * (1.0 - math.exp(-dt * speed))
+
+
+def mix(a, b, k: float):
+    return tuple(x + (y - x) * k for x, y in zip(a, b))
+
+
+def rounded(cr, x: float, y: float, w: float, h: float, r: float) -> None:
+    r = min(r, w / 2, h / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def draw_orb(cr, cx: float, cy: float, size: float, state: str, t: float, inner=None, outer=None) -> None:
     """The animated dot: a breathing glow and, while working, a turning arc."""
+    base_inner, base_outer = COLORS.get(state, COLORS["idle"])
+    inner = inner or base_inner
+    outer = outer or base_outer
+    speed = {"working": 2.6, "confirm": 4.0, "stopped": 0.0}.get(state, 1.0)
+    pulse = 0.5 + 0.5 * math.sin(t * speed) if speed else 1.0
+    r_glow = size * (0.36 + 0.10 * pulse)
+    for i in range(6, 0, -1):
+        cr.set_source_rgba(*outer, 0.05 * i * (0.6 + 0.4 * pulse))
+        cr.arc(cx, cy, r_glow * (0.55 + i * 0.09), 0, 2 * math.pi)
+        cr.fill()
+    cr.set_source_rgb(*inner)
+    cr.arc(cx, cy, size * 0.22, 0, 2 * math.pi)
+    cr.fill()
+    if state in ("working", "confirm"):
+        start = (t * (3.2 if state == "working" else 1.6)) % (2 * math.pi)
+        cr.set_line_width(2.0)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_source_rgba(*outer, 0.95)
+        cr.arc(cx, cy, size * 0.40, start, start + math.pi * 0.9)
+        cr.stroke()
+
+
+class Orb(Gtk.DrawingArea):
+    """The dot as a widget, for the confirmation card."""
 
     def __init__(self, size: int = 30):
         super().__init__()
@@ -150,33 +182,238 @@ class Orb(Gtk.DrawingArea):
         return True
 
     def on_draw(self, _w, cr) -> bool:
-        t = time.monotonic() - self.t0
-        s = self.size
-        cx = cy = s / 2
-        inner, outer = COLORS.get(self.state, COLORS["idle"])
-        speed = {"working": 2.6, "confirm": 4.0, "stopped": 0.0}.get(self.state, 1.0)
-        pulse = 0.5 + 0.5 * math.sin(t * speed) if speed else 1.0
-        # Glow.
-        r_glow = s * (0.36 + 0.10 * pulse)
-        for i in range(6, 0, -1):
-            cr.set_source_rgba(*outer, 0.05 * i * (0.6 + 0.4 * pulse))
-            cr.arc(cx, cy, r_glow * (0.55 + i * 0.09), 0, 2 * math.pi)
-            cr.fill()
-        # Core.
-        cr.set_source_rgb(*inner)
-        cr.arc(cx, cy, s * 0.22, 0, 2 * math.pi)
-        cr.fill()
-        if self.state in ("working", "confirm"):
-            start = (t * (3.2 if self.state == "working" else 1.6)) % (2 * math.pi)
-            cr.set_line_width(2.2)
-            cr.set_source_rgba(*outer, 0.95)
-            cr.arc(cx, cy, s * 0.40, start, start + math.pi * 0.9)
-            cr.stroke()
+        draw_orb(cr, self.size / 2, self.size / 2, self.size, self.state, time.monotonic() - self.t0)
         return False
 
 
+class Capsule:
+    """The floating capsule's look and motion, apart from its window so it
+    can be drawn anywhere (the tests draw it to a picture).
+
+    One line: the dot, what Claude is doing, the mode in a quieter tone and a
+    round stop button. Its width follows the text; with nothing new to say it
+    shrinks to the dot alone, and it opens again under the pointer."""
+
+    HEIGHT = 40.0
+    MIN_WIDTH = 150.0
+    MAX_WIDTH = 440.0
+    FONT = "Inter, Ubuntu, Noto Sans, Cantarell, Sans"
+
+    def __init__(self):
+        self.state = "idle"
+        self.mode = "dry-run"
+        self.text = "Pronto"
+        self.old_text = ""
+        self.text_k = 1.0  # 0: the old text shows, 1: the new one
+        self.width = self.HEIGHT
+        self.open_k = 0.0  # 0: the dot alone, 1: fully open
+        self.show_k = 0.0  # 0: invisible, 1: shown
+        self.stop_k = 0.0  # the stop button's hover glow
+        self.stop_show = 1.0
+        self.inner, self.outer = COLORS["idle"]
+        self.t = 0.0
+        self.visible = False
+        self.hover = False
+        self.hover_stop = False
+        self.last_activity = 0.0
+        self.pressed_k = 0.0
+
+    # --- what it shows -----------------------------------------------------
+
+    def set(self, state: str, mode: str, text: str) -> None:
+        if not self.visible:
+            # Appearing: the text is simply there, with nothing to fade from.
+            self.old_text, self.text, self.text_k = "", text, 1.0
+        elif text != self.text:
+            self.old_text, self.text, self.text_k = self.text, text, 0.0
+        self.state, self.mode = state, mode
+        self.last_activity = self.t
+        self.visible = True
+
+    def wants_open(self) -> bool:
+        if self.hover or self.state in ("working", "confirm"):
+            return True
+        return self.t - self.last_activity < IDLE_SHRINK_S
+
+    def wants_shown(self) -> bool:
+        if not self.visible:
+            return False
+        if self.hover or self.state in ("working", "confirm"):
+            return True
+        return self.t - self.last_activity < IDLE_HIDE_S
+
+    def secondary(self) -> str:
+        return MODE_NAMES.get(self.mode, self.mode)
+
+    # --- layout ------------------------------------------------------------
+
+    def _layout(self, cr, text: str, weight, size: float):
+        layout = PangoCairo.create_layout(cr)
+        font = Pango.FontDescription(self.FONT)
+        font.set_absolute_size(size * Pango.SCALE)
+        font.set_weight(weight)
+        layout.set_font_description(font)
+        layout.set_text(text, -1)
+        layout.set_single_paragraph_mode(True)
+        return layout
+
+    def _main(self, cr, text: str):
+        """The main line, cut with "…" so the mode and the stop button
+        always fit beside it."""
+        mode = self._layout(cr, self.secondary(), Pango.Weight.NORMAL, 11.5).get_pixel_size()[0]
+        layout = self._layout(cr, text, Pango.Weight.SEMIBOLD, 13)
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_width(int(self.MAX_WIDTH - 40 - 12 - mode - 10 - 34) * Pango.SCALE)
+        return layout
+
+    def open_width(self, cr) -> float:
+        """How wide the open capsule is for the current text."""
+        main = self._main(cr, self.text).get_pixel_size()[0]
+        mode = self._layout(cr, self.secondary(), Pango.Weight.NORMAL, 11.5).get_pixel_size()[0]
+        stop = 34 if self.state != "stopped" else 8
+        return max(self.MIN_WIDTH, min(self.MAX_WIDTH, 40 + main + 12 + mode + 10 + stop))
+
+    def stop_center(self, x: float, y: float) -> tuple[float, float]:
+        return x + self.width - self.HEIGHT / 2, y + self.HEIGHT / 2
+
+    def over_stop(self, px: float, py: float, x: float, y: float) -> bool:
+        if self.state == "stopped" or self.open_k < 0.6:
+            return False
+        cx, cy = self.stop_center(x, y)
+        return math.hypot(px - cx, py - cy) <= 15
+
+    def inside(self, px: float, py: float, x: float, y: float) -> bool:
+        return x <= px <= x + self.width and y <= py <= y + self.HEIGHT
+
+    # --- motion ------------------------------------------------------------
+
+    def step(self, dt: float, cr) -> None:
+        self.t += dt
+        target = self.open_width(cr) if self.wants_open() else self.HEIGHT
+        self.width = ease(self.width, target, dt, 13.0)
+        full = max(self.open_width(cr), self.HEIGHT + 1)
+        self.open_k = max(0.0, min(1.0, (self.width - self.HEIGHT) / (full - self.HEIGHT)))
+        self.show_k = ease(self.show_k, 1.0 if self.wants_shown() else 0.0, dt, 9.0)
+        self.text_k = ease(self.text_k, 1.0, dt, 11.0)
+        self.stop_k = ease(self.stop_k, 1.0 if self.hover_stop else 0.0, dt, 18.0)
+        self.stop_show = ease(self.stop_show, 0.0 if self.state == "stopped" else 1.0, dt, 12.0)
+        inner, outer = COLORS.get(self.state, COLORS["idle"])
+        k = 1.0 - math.exp(-dt * 8.0)
+        self.inner, self.outer = mix(self.inner, inner, k), mix(self.outer, outer, k)
+
+    # --- drawing -----------------------------------------------------------
+
+    def draw(self, cr, x: float, y: float) -> None:
+        """The capsule with its top-left corner at (x, y)."""
+        h, w = self.HEIGHT, self.width
+        a = self.show_k
+        if a <= 0.01:
+            return
+        y += (1.0 - a) * 8.0  # rises into place as it appears
+        # A soft shadow under it.
+        for i in range(5, 0, -1):
+            cr.set_source_rgba(0, 0, 0, 0.035 * a)
+            rounded(cr, x - i, y - i + 3, w + 2 * i, h + 2 * i, (h + 2 * i) / 2)
+            cr.fill()
+        rounded(cr, x, y, w, h, h / 2)
+        cr.set_source_rgba(0.085, 0.080, 0.075, 0.94 * a)
+        cr.fill_preserve()
+        cr.save()
+        cr.clip()
+        # A faint light on the upper half, and a band of light that crosses
+        # the capsule while Claude works.
+        glow = cairo.LinearGradient(0, y, 0, y + h)
+        glow.add_color_stop_rgba(0, 1, 1, 1, 0.055 * a)
+        glow.add_color_stop_rgba(0.55, 1, 1, 1, 0.0)
+        cr.set_source(glow)
+        cr.paint()
+        if self.state in ("working", "confirm") and self.open_k > 0.2:
+            span = w + 160
+            pos = x - 80 + (self.t * 150) % span
+            band = cairo.LinearGradient(pos - 70, 0, pos + 70, 0)
+            band.add_color_stop_rgba(0, *self.outer, 0.0)
+            band.add_color_stop_rgba(0.5, *self.outer, 0.10 * a * self.open_k)
+            band.add_color_stop_rgba(1, *self.outer, 0.0)
+            cr.set_source(band)
+            cr.paint()
+        cr.restore()
+        rounded(cr, x + 0.5, y + 0.5, w - 1, h - 1, h / 2)
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(1, 1, 1, 0.10 * a)
+        cr.stroke()
+
+        cr.push_group()
+        draw_orb(cr, x + h / 2, y + h / 2, 28, self.state, self.t, self.inner, self.outer)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(a)
+
+        k = self.open_k
+        if k <= 0.02:
+            return
+        cr.save()
+        rounded(cr, x, y, w, h, h / 2)
+        cr.clip()
+        text_x = x + 40
+        stop_room = 34 * self.stop_show + 8 * (1 - self.stop_show)
+        room = max(0.0, w - 40 - stop_room)
+        cr.rectangle(text_x, y, room, h)
+        cr.clip()
+        main_w = 0
+        for text, alpha, dy in (
+            (self.old_text, (1 - self.text_k), -7 * self.text_k),
+            (self.text, self.text_k, 7 * (1 - self.text_k)),
+        ):
+            if not text or alpha <= 0.01:
+                continue
+            layout = self._main(cr, text)
+            tw, th = layout.get_pixel_size()
+            if text is self.text:
+                main_w = tw
+            cr.move_to(text_x, y + (h - th) / 2 + dy)
+            cr.set_source_rgba(0.965, 0.945, 0.918, alpha * a * k)
+            PangoCairo.show_layout(cr, layout)
+        mode = self._layout(cr, self.secondary(), Pango.Weight.NORMAL, 11.5)
+        _mw, mh = mode.get_pixel_size()
+        tint = {"drive": (0.96, 0.64, 0.38), "background": (0.91, 0.77, 0.42)}.get(self.mode, (0.66, 0.85, 0.86))
+        cr.move_to(text_x + main_w + 12, y + (h - mh) / 2 + 0.5)
+        cr.set_source_rgba(*tint, 0.80 * a * k * self.text_k)
+        PangoCairo.show_layout(cr, mode)
+        cr.restore()
+
+        # The stop button: a round one with a small square.
+        s = self.stop_show * k * a
+        if s > 0.02:
+            cx, cy = self.stop_center(x, y)
+            r = 12.5 + 1.0 * self.stop_k - 1.5 * self.pressed_k
+            base, hot = (1, 1, 1), (0.86, 0.36, 0.26)
+            cr.arc(cx, cy, r, 0, 2 * math.pi)
+            cr.set_source_rgba(*mix(base, hot, self.stop_k), (0.10 + 0.90 * self.stop_k) * s)
+            cr.fill()
+            q = 4.2
+            rounded(cr, cx - q, cy - q, 2 * q, 2 * q, 1.6)
+            cr.set_source_rgba(1, 1, 1, (0.78 + 0.22 * self.stop_k) * s)
+            cr.fill()
+
+
+def state_dir() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "FreefallClaude")
+
+
 class Bar:
+    """The capsule's window: transparent, always on top, never focused. The
+    window keeps one size; the capsule changes width inside it, so nothing
+    jumps. Only the capsule itself takes the pointer: around it, clicks go
+    to whatever is underneath."""
+
+    WIDTH = int(Capsule.MAX_WIDTH) + 28
+    HEIGHT = int(Capsule.HEIGHT) + 30
+    POSITION_FILE = "bar-position.json"
+
     def __init__(self, demo: bool = False):
+        self.capsule = Capsule()
+        # Text is measured here, off screen, between frames.
+        self.measure = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
         self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         w = self.win
         w.set_title(TITLE)
@@ -189,71 +426,161 @@ class Bar:
         w.set_accept_focus(False)
         w.set_focus_on_map(False)
         w.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        w.set_default_size(self.WIDTH, self.HEIGHT)
+        w.set_size_request(self.WIDTH, self.HEIGHT)
         w.stick()
-        transparent(w)
-
-        pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        pill.get_style_context().add_class("ff-pill")
-        self.orb = Orb(30)
-        pill.pack_start(self.orb, False, False, 0)
-
-        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.title = Gtk.Label(label="Claude")
-        self.title.get_style_context().add_class("ff-title")
-        self.title.set_xalign(0)
-        self.chip = Gtk.Label(label="Teste")
-        self.chip.get_style_context().add_class("ff-chip")
-        top.pack_start(self.title, False, False, 0)
-        top.pack_start(self.chip, False, False, 0)
-        self.text = Gtk.Label(label="Pronto")
-        self.text.get_style_context().add_class("ff-text")
-        self.text.set_xalign(0)
-        self.text.set_ellipsize(Pango.EllipsizeMode.END)
-        self.text.set_max_width_chars(34)
-        self.text.set_width_chars(34)
-        texts.pack_start(top, False, False, 0)
-        texts.pack_start(self.text, False, False, 0)
-        pill.pack_start(texts, True, True, 0)
-
-        self.stop = Gtk.Button(label="Parar")
-        self.stop.get_style_context().add_class("ff-stop")
-        self.stop.set_can_focus(False)
-        self.stop.set_tooltip_text("Para tudo, como Esc duas vezes")
-        self.stop.connect("clicked", self.on_stop)
-        pill.pack_start(self.stop, False, False, 0)
-
-        outer = Gtk.Box()
-        outer.set_border_width(6)
-        outer.add(pill)
-        w.add(outer)
-        w.connect("realize", lambda *_: self.place())
+        screen = w.get_screen()
+        visual = screen.get_rgba_visual()
+        self.composited = visual is not None and screen.is_composited()
+        if self.composited:
+            w.set_visual(visual)
+        w.set_app_paintable(True)
+        w.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+        )
+        w.connect("draw", self.on_draw)
+        w.connect("button-press-event", self.on_press)
+        w.connect("button-release-event", self.on_release)
+        w.connect("motion-notify-event", self.on_motion)
+        w.connect("leave-notify-event", self.on_leave)
+        w.connect("configure-event", self.on_configure)
         self.shown = False
-        self.opacity = 0.0
-        self.target_opacity = 0.0
-        self.last_activity = time.monotonic()
-        self.state = "idle"
-        GLib.timeout_add(30, self.fade)
-        GLib.timeout_add(1000, self.idle_check)
+        self.last_frame = None
+        self.shape_key = None
+        self.dragged = False
+        self.press_on_stop = False
+        self.save_timer = 0
+        self.position = self.load_position()
         if demo:
             self.demo_steps = [
-                dict(state="working", mode="background", app="xed", text="Abrindo o Editor de textos"),
+                dict(state="working", mode="background", app="xed", text="Abrindo o Editor de texto"),
                 dict(state="working", mode="background", app="xed", text="Digitando o resumo da Hipocrática"),
-                dict(state="confirm", mode="drive", text="Esperando sua resposta: enviar o e-mail?"),
+                dict(state="confirm", mode="drive", text="Esperando sua resposta"),
                 dict(state="working", mode="drive", text="Clicando em Enviar"),
                 dict(state="idle", mode="drive", text="Pronto"),
                 dict(state="stopped", mode="dry-run", text="Parado por você"),
             ]
-            GLib.timeout_add(1800, self.demo)
+            GLib.timeout_add(1500, self.demo)
         else:
             GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.on_stdin)
 
-    def place(self) -> None:
+    # --- where it sits -----------------------------------------------------
+
+    def origin(self) -> tuple[float, float]:
+        """The capsule's top-left corner inside the window: centered."""
+        return (self.WIDTH - self.capsule.width) / 2, (self.HEIGHT - Capsule.HEIGHT) / 2 - 2
+
+    def monitors(self) -> list:
+        display = Gdk.Display.get_default()
+        out = []
+        for i in range(display.get_n_monitors()):
+            mon = display.get_monitor(i)
+            out.append(mon.get_workarea() if hasattr(mon, "get_workarea") else mon.get_geometry())
+        return out
+
+    def default_position(self) -> tuple[int, int]:
+        """Bottom center of the main screen, clear of tabs and title bars."""
         display = Gdk.Display.get_default()
         mon = display.get_primary_monitor() or display.get_monitor(0)
         geo = mon.get_workarea() if hasattr(mon, "get_workarea") else mon.get_geometry()
-        width, _h = self.win.get_size()
-        self.win.move(geo.x + (geo.width - width) // 2, geo.y + 10)
+        return geo.x + (geo.width - self.WIDTH) // 2, geo.y + geo.height - self.HEIGHT - 18
+
+    def load_position(self) -> tuple[int, int] | None:
+        """Where the user left the capsule, if that place is still on a screen."""
+        try:
+            with open(os.path.join(state_dir(), self.POSITION_FILE), encoding="utf-8") as f:
+                saved = json.load(f)
+            x, y = int(saved["x"]), int(saved["y"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        cx, cy = x + self.WIDTH // 2, y + self.HEIGHT // 2
+        for geo in self.monitors():
+            if geo.x <= cx <= geo.x + geo.width and geo.y <= cy <= geo.y + geo.height:
+                return x, y
+        return None
+
+    def save_position(self) -> bool:
+        self.save_timer = 0
+        x, y = self.win.get_position()
+        self.position = (x, y)
+        try:
+            os.makedirs(state_dir(), exist_ok=True)
+            with open(os.path.join(state_dir(), self.POSITION_FILE), "w", encoding="utf-8") as f:
+                json.dump(dict(x=x, y=y), f)
+        except OSError:
+            pass
+        return False
+
+    def place(self) -> None:
+        self.win.move(*(self.position or self.default_position()))
+
+    def on_configure(self, _w, _ev) -> bool:
+        # Only a move the user made is remembered.
+        if self.dragged:
+            if self.save_timer:
+                GLib.source_remove(self.save_timer)
+            self.save_timer = GLib.timeout_add(500, self.save_position)
+        return False
+
+    # --- the pointer -------------------------------------------------------
+
+    def on_press(self, _w, ev) -> bool:
+        ox, oy = self.origin()
+        c = self.capsule
+        if ev.button != 1 or not c.inside(ev.x, ev.y, ox, oy):
+            return False
+        if ev.type == Gdk.EventType.DOUBLE_BUTTON_PRESS and not c.over_stop(ev.x, ev.y, ox, oy):
+            # Twice on the capsule: back to its usual place.
+            self.position = None
+            self.dragged = False
+            try:
+                os.remove(os.path.join(state_dir(), self.POSITION_FILE))
+            except OSError:
+                pass
+            self.place()
+            return True
+        if c.over_stop(ev.x, ev.y, ox, oy):
+            self.press_on_stop = True
+            c.pressed_k = 1.0
+            return True
+        # Anywhere else on it: the user carries it to another place.
+        self.dragged = True
+        self.win.begin_move_drag(1, int(ev.x_root), int(ev.y_root), ev.time)
+        return True
+
+    def on_release(self, _w, ev) -> bool:
+        ox, oy = self.origin()
+        c = self.capsule
+        c.pressed_k = 0.0
+        if self.press_on_stop and c.over_stop(ev.x, ev.y, ox, oy):
+            self.on_stop()
+        self.press_on_stop = False
+        return True
+
+    def on_motion(self, _w, ev) -> bool:
+        ox, oy = self.origin()
+        c = self.capsule
+        c.hover = c.inside(ev.x, ev.y, ox, oy)
+        c.hover_stop = c.over_stop(ev.x, ev.y, ox, oy)
+        window = self.win.get_window()
+        if window is not None:
+            name = "pointer" if c.hover_stop else ("grab" if c.hover else "default")
+            window.set_cursor(Gdk.Cursor.new_from_name(window.get_display(), name))
+        return False
+
+    def on_leave(self, _w, _ev) -> bool:
+        self.capsule.hover = self.capsule.hover_stop = False
+        return False
+
+    def on_stop(self) -> None:
+        print("stop", flush=True)
+        self.update(dict(state="stopped", mode="dry-run", text="Parado por você"))
+
+    # --- messages ----------------------------------------------------------
 
     def demo(self) -> bool:
         if not self.demo_steps:
@@ -263,11 +590,6 @@ class Bar:
         return True
 
     def on_stdin(self, fd, cond) -> bool:
-        if cond & (GLib.IO_HUP | GLib.IO_ERR):
-            line = sys.stdin.readline()
-            if not line:
-                Gtk.main_quit()
-                return False
         line = sys.stdin.readline()
         if not line:
             Gtk.main_quit()
@@ -282,51 +604,64 @@ class Bar:
 
     def update(self, msg: dict) -> None:
         state = msg.get("state", "working")
+        c = self.capsule
         if state == "off":
-            self.target_opacity = 0.0
+            c.visible = False
             return
-        self.state = state
-        self.orb.state = state
         mode = msg.get("mode") or "dry-run"
-        self.chip.set_text(MODE_NAMES.get(mode, mode))
-        ctx = self.chip.get_style_context()
-        for m in MODE_NAMES:
-            ctx.remove_class(m)
-        ctx.add_class(mode)
-        app = msg.get("app")
-        self.title.set_text(f"Claude · {app}" if app else "Claude")
         text = msg.get("text") or {"idle": "Pronto", "stopped": "Parado por você"}.get(state, "Trabalhando…")
-        self.text.set_text(text)
-        self.stop.set_sensitive(state != "stopped")
-        self.last_activity = time.monotonic()
-        self.target_opacity = 1.0
+        c.set(state, mode, " ".join(str(text).split()))
         if not self.shown:
-            Gtk.Widget.set_opacity(self.win, 0.0)
             self.win.show_all()
             self.place()
             self.shown = True
+            self.last_frame = None
+            self.win.add_tick_callback(self.on_tick)
 
-    def idle_check(self) -> bool:
-        if self.state in ("idle", "stopped") and time.monotonic() - self.last_activity > IDLE_HIDE_S:
-            self.target_opacity = 0.0
-        return True
+    # --- frames ------------------------------------------------------------
 
-    def fade(self) -> bool:
-        if not self.shown:
+    def on_tick(self, _w, clock) -> bool:
+        now = clock.get_frame_time() / 1e6
+        dt = 0.016 if self.last_frame is None else max(0.0, min(0.1, now - self.last_frame))
+        self.last_frame = now
+        c = self.capsule
+        window = self.win.get_window()
+        if window is None:
             return True
-        step = 0.12
-        if abs(self.opacity - self.target_opacity) > 0.01:
-            self.opacity += step if self.target_opacity > self.opacity else -step
-            self.opacity = min(1.0, max(0.0, self.opacity))
-            Gtk.Widget.set_opacity(self.win, self.opacity)
-            if self.opacity <= 0.0:
-                self.win.hide()
-                self.shown = False
+        c.step(dt, self.measure)
+        if c.show_k <= 0.01 and not c.wants_shown():
+            self.win.hide()
+            self.shown = False
+            return False
+        self.reshape()
+        self.win.queue_draw()
         return True
 
-    def on_stop(self, _b) -> None:
-        print("stop", flush=True)
-        self.update(dict(state="stopped", mode="dry-run", text="Parado por você"))
+    def reshape(self) -> None:
+        """Only the capsule takes the pointer; without a compositor it is
+        also the only part of the window that exists."""
+        ox, oy = self.origin()
+        key = (round(ox), round(self.capsule.width))
+        if key == self.shape_key:
+            return
+        self.shape_key = key
+        rect = cairo.RectangleInt(int(ox) - 2, int(oy) - 2, int(self.capsule.width) + 4, int(Capsule.HEIGHT) + 4)
+        region = cairo.Region(rect)
+        self.win.input_shape_combine_region(region)
+        if not self.composited:
+            self.win.shape_combine_region(region)
+
+    def on_draw(self, _w, cr) -> bool:
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        if self.composited:
+            cr.set_source_rgba(0, 0, 0, 0)
+        else:
+            cr.set_source_rgb(0.085, 0.080, 0.075)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        ox, oy = self.origin()
+        self.capsule.draw(cr, ox, oy)
+        return True
 
 
 class Ask:

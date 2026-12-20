@@ -15,11 +15,11 @@
      out\freefall-claude-<version>.mcpb.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.5.0
+  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.6.0
 #>
 param(
   [string] $HostPython = "python",
-  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.5.0",
+  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.6.0",
   [string] $McpbVersion = "2.1.2"
 )
 

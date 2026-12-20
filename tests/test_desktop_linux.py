@@ -365,3 +365,65 @@ def test_instructions_follow_the_system():
     for text in (linux, win):
         assert "freefall_open" in text and "freefall_read" in text and "freefall_act" in text
         assert "Claude in Chrome" in text
+
+
+# --- reading a web page as text ------------------------------------------------
+
+PAGE = """<!doctype html><html><head><title>Hipocrática — ferramentas</title>
+<style>.x{color:red}</style><script>var segredo = 1;</script></head><body>
+<nav><a href="/ferramentas">Ferramentas</a> <a href="#topo">Topo</a></nav>
+<h1>Facilitamos o caminho do cuidado.</h1>
+<p>Ferramentas digitais que <b>simplificam</b> processos.</p>
+<ul><li>LME Online<li>SINAN Fácil</ul>
+<div hidden>não aparece</div><p hidden>parágrafo sem fim
+<p>Depois do oculto.</p>
+<a href="https://lme.example/app">Acessar ferramenta</a>
+<input type="password" value="senha123"><input placeholder="Buscar">
+</body></html>"""
+
+
+def test_a_page_becomes_reading_text_with_headings_lists_and_links():
+    from freefall.desktop.files import page_text
+
+    title, text = page_text(PAGE, "https://hipocratica.com.br/")
+    assert title == "Hipocrática — ferramentas"
+    assert "# Facilitamos o caminho do cuidado." in text
+    assert "Ferramentas digitais que simplificam processos." in text
+    assert "- LME Online" in text and "- SINAN Fácil" in text
+    assert "[Ferramentas](https://hipocratica.com.br/ferramentas)" in text
+    assert "[Acessar ferramenta](https://lme.example/app)" in text
+    assert "Depois do oculto." in text and "[campo: Buscar]" in text
+    for gone in ("segredo", "color:red", "não aparece", "senha123", "#topo"):
+        assert gone not in text, gone
+
+
+def test_only_public_hosts_are_read():
+    from freefall.desktop.files import check_public, fetch_public
+
+    def to(address):
+        return lambda host, port: [(2, 1, 6, "", (address, 0))]
+
+    check_public("example.com", to("93.184.215.14"))
+    for local in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "::1", "fe80::1"):
+        with pytest.raises(ValueError, match="public internet"):
+            check_public("x.test", to(local))
+    for bad in ("file:///etc/passwd", "ftp://example.com/x", "https://user:pw@example.com/", "http://127.0.0.1:8080/"):
+        with pytest.raises(ValueError):
+            fetch_public(bad)
+
+
+def test_read_url_gives_the_text_and_says_when_a_page_is_thin(tmp_path):
+    from freefall.desktop.files import Files
+
+    files = Files(tmp_path, platform="linux")
+    got = files.read_url(
+        "https://hipocratica.com.br", lambda url: (url + "/", "text/html; charset=utf-8", PAGE.encode())
+    )
+    assert got["kind"] == "text" and got["format"] == "web" and got["url"].endswith(".br/")
+    assert got["name"].startswith("Hipocrática") and "LME Online" in got["text"] and "note" not in got
+    thin = files.read_url(
+        "https://app.example", lambda url: (url, "text/html", b"<html><body><div id=root></div></body></html>")
+    )
+    assert "scripts" in thin["note"]
+    with pytest.raises(ValueError, match="not a page"):
+        files.read_url("https://x.example/a.zip", lambda url: (url, "application/zip", b"PK"))

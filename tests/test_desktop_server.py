@@ -546,6 +546,44 @@ def test_write_saves_a_new_text_file_and_needs_the_users_switch(tmp_path):
     asyncio.run(run())
 
 
+def test_the_first_look_of_an_app_waits_for_its_window_to_draw(tmp_path):
+    # xed on Linux Mint: black picture and no elements on the first look (19/12/2026).
+    async def run():
+        async with desktop(tmp_path) as d:
+            d._bind = lambda app: asyncio.sleep(0, result=app)
+            calls = 0
+            real = None
+
+            async def late(method, **kw):
+                nonlocal calls
+                data = await real(method, **kw)
+                if method == "look":
+                    calls += 1
+                    if calls < 3:
+                        data = dict(data, elements=[])
+                return data
+
+            s = await d.sup.ensure(d.scope.__class__("xed", "dry-run"))
+            real, s.call = s.call, late
+            out = text_of(await d.target("xed", "dry-run"))
+            assert calls == 3 and out["elements"] == 3 and "elements_note" not in out
+
+    asyncio.run(run())
+
+
+def test_read_takes_a_link_and_needs_the_users_switch(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            d.files.read_url = lambda url: dict(kind="text", name="Hipocrática", text="# Olá", format="web", url=url)
+            out = await d.read_file("https://hipocratica.com.br")
+            assert text_of(out)["url"] == "https://hipocratica.com.br" and out[1].text == "# Olá"
+        async with desktop(tmp_path, settings=Settings()) as d:
+            d.files.read_url = lambda url: pytest.fail("must not fetch")
+            assert "Permitir ações reais" in text_of(await d.read_file("https://hipocratica.com.br"))["error"]
+
+    asyncio.run(run())
+
+
 # --- the real Rust client, when built --------------------------------------
 
 

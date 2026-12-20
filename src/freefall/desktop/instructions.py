@@ -13,7 +13,8 @@ import sys
 _HEAD = """Freefall lets you see and operate this {system} computer for the user.
 
 Choose the shortest path. Before clicking through any app, ask yourself whether a direct tool does the job:
-- A web page: freefall_open with the link opens it in the user's browser. For work inside web pages (reading, forms, sites with a login), Claude in Chrome is faster and surer when it is connected in this conversation: use it, and keep Freefall for desktop apps.
+- What a web page says: freefall_read with its link returns the whole page as text at once (headings, text, links), with no screenshot and no scrolling. Use it whenever the question is about a public page's content. It sees no login and runs no scripts: if the answer has a `note` that the page came thin, look at the screen instead.
+- A web page for the user to see: freefall_open with the link opens it in the user's browser. For work inside web pages (reading, forms, sites with a login), Claude in Chrome is faster and surer when it is connected in this conversation: use it, and keep Freefall for desktop apps.
 - A file or folder: freefall_open with its path opens it in its app. freefall_files finds the newest files (what was just downloaded or saved): never hunt for them in a file manager.
 - Bring a file into the conversation (a PDF, a document, an image): freefall_read. When the user asks to "send it to the chat", read it and answer about it here.
 - Save text the user asked for (notes, a summary, a table as CSV) as a file: freefall_write creates it in the home folder without touching any app; then freefall_open shows it. Use an editor on screen only when the user wants the text typed into an app.
@@ -44,6 +45,7 @@ How to work:
 - A coordinate line whose target area changed since your last look comes back "stale_target" and the rest of the batch does not run: that guards against clicking into a dialog you have not seen. Look again and send the next lines. Element lines (#N) are re-read by the client and do not have this limit, so prefer them.
 - To type into an app, target it in background and type by element (type #N "..."). In drive Freefall cannot see which field has the focus, so with confirmations on every type and return there asks the user in a dialog: use drive for clicking, menus and switching apps, not for writing text.
 - When a tool answers with an error, read its "What to do" part and follow it before trying anything else; freefall_selftest diagnoses the installation (screen, window list, accessibility) and its `advice` says what to tell the user. If an app's look has `elements_note`, its elements cannot be listed: work from the picture in drive mode.
+- The small dark capsule with a colored dot, a short text such as "Olhando a tela inteira" and a round stop button is Freefall's own floating bar, which the user may have dragged anywhere: it is not part of any app. Never click it, and do not report it as something on the page.
 - If a line comes back "interrupted", the user touched the mouse or keyboard: stop, and ask before going on.
 - After the last step, check the result with a look and tell the user in one or two sentences what was done. If something did not work, say so plainly instead of claiming success.
 {system_lines}
