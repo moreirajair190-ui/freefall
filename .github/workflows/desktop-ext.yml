@@ -111,6 +111,36 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Only when the commit message asks for it ("[export-windows]"): put the
+  # Windows package on the branch dist-windows, for whoever cannot download
+  # workflow artifacts (they need a GitHub login). The branch holds that one
+  # file and is replaced each time; delete it once the file is fetched.
+  export-windows:
+    name: export the Windows package to a branch
+    needs: mcpb
+    if: contains(github.event.head_commit.message, '[export-windows]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Fetch the package and push it to dist-windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir dist && cd dist
+          gh run download "$RUN_ID" -R "$REPO" -n freefall-claude-mcpb
+          ls -la
+          sha256sum *.mcpb | tee SHA256SUMS
+          git init -q -b dist-windows
+          git -c user.name="github-actions" -c user.email="actions@users.noreply.github.com" add -A
+          git -c user.name="github-actions" -c user.email="actions@users.noreply.github.com" commit -q -m "Windows package of run $RUN_ID"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" dist-windows
+
   mcpb-linux:
     name: mcpb (linux)
     runs-on: ubuntu-24.04
