@@ -36,6 +36,10 @@ TEXT = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".log", ".ini", ".yaml", ".yml",
     ".toml", ".srt", ".vtt", ".tex", ".rtf", ".py", ".js", ".ts", ".css", ".sql", ".sh",
 }  # fmt: skip
+# What freefall_write may create: plain text and data only, never something
+# a double click would run or a browser would execute.
+WRITABLE = {".txt", ".md", ".csv", ".tsv", ".json"}
+MAX_WRITE_CHARS = 400_000
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 # XDG user dirs (~/.config/user-dirs.dirs) by the name Claude passes.
@@ -213,6 +217,50 @@ class Files:
             chunks.append(reader.pages[i].extract_text() or "")
         text = "\n\f".join(chunks)
         return text if text.strip() else None
+
+    # --- write ------------------------------------------------------------
+
+    def write(self, raw: str, text: str) -> dict:
+        """Save `text` as a new text file in the home folder. A bare file
+        name goes to the documents folder. An existing file is never
+        replaced: the new one gets a free name ("notas (2).txt")."""
+        raw = raw.strip()
+        if not raw:
+            raise ValueError("give a file name, such as notas.txt")
+        if not isinstance(text, str) or not text:
+            raise ValueError("there is no text to save")
+        if len(text) > MAX_WRITE_CHARS:
+            raise ValueError(f"the text is too long to save here (limit {MAX_WRITE_CHARS} characters)")
+        if "/" not in raw and "\\" not in raw and not raw.startswith("~"):
+            try:
+                p = self.inside(str(self.folder("documents") / raw))
+            except ValueError:
+                p = self.inside(raw)
+        else:
+            p = self.inside(raw)
+        if not p.suffix:
+            p = p.with_name(p.name + ".txt")
+        if p.suffix.lower() not in WRITABLE:
+            kinds = ", ".join(sorted(WRITABLE))
+            raise ValueError(f"only text files can be saved here ({kinds}), not {p.suffix}")
+        if not p.parent.is_dir():
+            raise ValueError(f"the folder {p.parent} does not exist")
+        stem, n, target = p.stem, 1, p
+        while True:
+            try:
+                # "x": never over a file that is already there.
+                with open(target, "x", encoding="utf-8", newline="\n") as f:
+                    f.write(text if text.endswith("\n") else text + "\n")
+                break
+            except FileExistsError:
+                n += 1
+                if n > 99:
+                    raise ValueError(f"too many files named like {p.name}") from None
+                target = p.with_name(f"{stem} ({n}){p.suffix}")
+        out = dict(saved=str(target), chars=len(text))
+        if target != p:
+            out["note"] = f"{p.name} already exists and was left as it is"
+        return out
 
     # --- open -------------------------------------------------------------
 

@@ -168,11 +168,47 @@ class Supervisor:
         env["FREEFALL_OWNER_BRAIN"] = self.brain_url or ""
         return env
 
-    def fixture(self) -> str | None:
-        """The test app next to the client (runtime/bin), if packaged."""
+    def fixture(self) -> str | list[str] | None:
+        """The test app, if packaged: next to the client (runtime/bin) on
+        Windows; on Linux a small GTK program (runtime/fixture) run on the
+        system Python that has GTK (the one the floating bar uses)."""
+        here = os.path.dirname(self.client[-1])
         name = "freefall-fixture.exe" if sys.platform == "win32" else "freefall-fixture"
-        path = os.path.join(os.path.dirname(self.client[-1]), name)
-        return path if os.path.isfile(path) else None
+        path = os.path.join(here, name)
+        if os.path.isfile(path):
+            return path
+        script = os.path.normpath(os.path.join(here, "..", "fixture", "freefall_fixture.py"))
+        python = os.environ.get("FREEFALL_OVERLAY_PYTHON")
+        if sys.platform == "linux" and python and os.path.isfile(script):
+            return [python, "-I", script]
+        return None
+
+    async def doctor(self) -> dict | None:
+        """What the client's `--doctor` says about this session (Linux): the
+        display server, X11 and the accessibility bus. None where the client
+        has no such helper."""
+        if sys.platform != "linux" or self.fake:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self.client,
+                "--doctor",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self.env,
+            )
+            async with asyncio.timeout(15):
+                out, err = await proc.communicate()
+        except (OSError, TimeoutError) as exc:
+            return dict(error=f"the client's check did not run: {exc or type(exc).__name__}")
+        try:
+            import json
+
+            report = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+            return report if isinstance(report, dict) else None
+        except (ValueError, IndexError):
+            return dict(error=(err.decode("utf-8", "replace").strip() or "no answer from the client")[:300])
 
     # --- life cycle ------------------------------------------------------
 

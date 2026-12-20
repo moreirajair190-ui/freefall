@@ -28,6 +28,7 @@ EXPECTED = {
     "freefall_open",
     "freefall_files",
     "freefall_read",
+    "freefall_write",
 }
 
 
@@ -69,7 +70,15 @@ async def main(folder: Path) -> int:
                 {"app": "notepad", "mode": "background"},
                 {"mode": "drive"},
                 {"target": "https://example.com"},
+                {"path": "freefall-check.txt", "text": "x"},
             ):
+                if "path" in args:
+                    out = text(await s.call_tool("freefall_write", args))
+                    print("write ->", out[:160])
+                    if "error" not in json.loads(out):
+                        print("freefall_write was accepted with actions off; it must be refused")
+                        return 1
+                    continue
                 if "target" in args:
                     out = text(await s.call_tool("freefall_open", args))
                     print("open ->", out[:160])

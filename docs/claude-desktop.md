@@ -47,7 +47,21 @@ Dry-run is always allowed and is the default.
 | `freefall_target` | choose app or full screen and the mode; opens an installed app by its AppID |
 | `freefall_act` | validate every line first (the brain's parser), then run them through the safety gate |
 | `freefall_stop` | cancel, let go of everything, back to dry-run |
-| `freefall_selftest` | the client starts and a frame comes back |
+| `freefall_selftest` | a frame comes back; on Linux the session (display server, window list, accessibility bus) with `advice`; the packaged test app is read and typed into |
+| `freefall_open` | a web link in the default browser, or a file or folder of the home folder in its app |
+| `freefall_files` | the newest files of a folder of the home folder |
+| `freefall_read` | the text of a PDF or document, or an image, into the conversation |
+| `freefall_write` | a new text file (.txt, .md, .csv, .tsv, .json) in the home folder; never replaces a file |
+
+On Linux, Claude Desktop starts extensions without the session's environment
+(no `DISPLAY`, and `DBUS_SESSION_BUS_ADDRESS=disabled:`). `server/index.js`
+completes each missing or unusable variable from a process above it, then a
+process of the user's desktop session, then the standard sockets. The client
+also finds the accessibility bus by itself (`AT_SPI_BUS_ADDRESS`, the session
+bus at `/run/user/UID/bus`, the `AT_SPI_BUS` property of the X root window).
+Without that bus an app can still be targeted on X11 in dry-run and drive
+(picture only, `elements_note` in the look); only background is refused.
+`freefall-linux --doctor` prints what the session offers as JSON.
 
 `freefall_act` stops at the first denied or failed line and lists the lines
 that did not run. In dry-run, results say `ok` for lines the client only

@@ -21,7 +21,7 @@ from websockets.asyncio.server import serve as listen
 
 from freefall.config import Config
 from freefall.desktop.apps_win import Apps
-from freefall.desktop.server import Desktop, line_failed, pick_fixture_elements
+from freefall.desktop.server import Desktop, app_or_none, explain, line_failed, pick_fixture_elements
 from freefall.desktop.settings import Settings
 from freefall.desktop.supervisor import Supervisor
 from freefall.server import Hub
@@ -444,6 +444,108 @@ def test_selftest_fails_when_the_test_app_never_sees_the_input(tmp_path):
     asyncio.run(run())
 
 
+def test_none_as_a_word_means_the_full_screen(tmp_path):
+    # The tool says "none for the full screen"; Claude sent the word (seen 19/12/2026).
+    assert app_or_none("none") is None and app_or_none(" Tela  inteira ") is None and app_or_none("") is None
+    assert app_or_none(None) is None and app_or_none("xed") == "xed"
+
+    async def run():
+        async with desktop(tmp_path) as d:
+            out = await d.target("none", "drive")
+            assert text_of(out)["scope"] == "full screen, drive"
+
+    asyncio.run(run())
+
+
+def test_a_target_that_fails_to_start_does_not_stay_as_the_scope(tmp_path):
+    client = tmp_path / "broken.py"
+    client.write_text(
+        "import sys\n"
+        "if '--private' in sys.argv:\n"
+        "    print('error: background mode acts through the buttons and fields (AT-SPI), "
+        "which cannot be reached: no bus', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "sys.argv[0] = " + repr(FAKE_CLIENT[1]) + "\n"
+        "exec(compile(open(sys.argv[0]).read(), sys.argv[0], 'exec'))\n"
+    )
+
+    async def run():
+        async with desktop(tmp_path, client=[sys.executable, str(client)]) as d:
+            d._bind = lambda app: asyncio.sleep(0, result=app)
+            out = text_of(await d.target("xed", "background"))
+            assert "AT-SPI" in out["error"] and "freefall_selftest" in out["error"] and "drive" in out["error"]
+            # The failed scope is gone: status and the next look are back on the full screen, in Teste.
+            status = await d.status()
+            assert status["mode"] == "dry-run" and "background" not in status["scope"]
+            assert text_of(await d.look())["scope"] == "full screen, dry-run"
+
+    asyncio.run(run())
+
+
+def test_failures_come_with_what_to_do():
+    assert 'mode="drive"' in explain("Private mode needs the AT-SPI bus: x", "background")
+    assert 'mode="drive"' not in explain("accessibility is off", "drive")
+    assert "close Claude Desktop" in explain("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)", "dry-run")
+    assert explain("opened Xed, but no window of it appeared within 15 s", "drive").endswith("15 s")
+
+
+def test_selftest_reports_the_session_and_gives_advice(tmp_path):
+    async def run():
+        async with desktop(tmp_path, elements=FIXTURE_ELEMENTS) as d:
+
+            async def doctor():
+                return dict(display="x11", x11=dict(ok=True, windows=3), accessibility=dict(ok=False, error="no bus"))
+
+            d.sup.doctor = doctor
+            d.sup.fixture = lambda: fake_fixture(tmp_path, pressed=True)
+            report = await d.selftest()
+            assert report["capture"]["ok"] and report["result"] == "failed"
+            assert report["session"]["accessibility"]["error"] == "no bus"
+            assert "accessibility" in report["test_app"] and "at-spi2-core" in report["advice"][0]
+
+            async def healthy():
+                return dict(display="x11", x11=dict(ok=True, windows=3), accessibility=dict(ok=True, apps=4))
+
+            d.sup.doctor = healthy
+            report = await d.selftest()
+            assert report["result"] == "ok" and "advice" not in report and report["test_app"]["ok"], report
+
+    asyncio.run(run())
+
+
+def test_write_saves_a_new_text_file_and_needs_the_users_switch(tmp_path):
+    from freefall.desktop.files import Files
+
+    home = tmp_path / "home"
+    (home / "Documentos").mkdir(parents=True)
+
+    async def run():
+        async with desktop(tmp_path) as d:
+            d.files = Files(home, platform="linux")
+            done = await d.write_file("resumo.md", "ação, coração, é, ç.")
+            assert done["saved"] == str(home / "Documentos" / "resumo.md")
+            assert (home / "Documentos" / "resumo.md").read_text(encoding="utf-8") == "ação, coração, é, ç.\n"
+            again = await d.write_file("resumo.md", "outro")
+            assert again["saved"].endswith("resumo (2).md") and "left as it is" in again["note"]
+            assert (home / "Documentos" / "resumo.md").read_text(encoding="utf-8").startswith("ação")
+            for bad in (
+                "nota.sh",
+                ".config/x.txt",
+                "../fora.txt",
+                "/etc/x.txt",
+                "pasta-que-nao-existe/x.txt",
+                "a.html",
+            ):
+                assert "error" in await d.write_file(bad, "x"), bad
+            assert (await d.write_file("sem-extensao", "x"))["saved"].endswith("sem-extensao.txt")
+        async with desktop(tmp_path, settings=Settings()) as d:
+            d.files = Files(home, platform="linux")
+            refused = await d.write_file("x.txt", "x")
+            assert "Permitir ações reais" in refused["error"] and not (home / "Documentos" / "x.txt").exists()
+
+    asyncio.run(run())
+
+
 # --- the real Rust client, when built --------------------------------------
 
 
@@ -553,6 +655,7 @@ def test_the_stdio_stream_carries_only_json_rpc(tmp_path):
             "freefall_open",
             "freefall_files",
             "freefall_read",
+            "freefall_write",
         ]
     )
     assert tools["freefall_look"]["annotations"]["readOnlyHint"] is True

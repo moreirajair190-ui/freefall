@@ -18,7 +18,7 @@
 # Output: .scratch/mcpb-linux/freefall-claude-linux-<version>.mcpb
 set -euo pipefail
 
-VERSION=${1:-0.4.1}
+VERSION=${1:-0.5.0}
 if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
   echo "bad version: $VERSION" >&2
   exit 2
@@ -71,6 +71,8 @@ install -m 0644 "$ROOT/LICENSE" "$EXT/LICENSE"
 install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$EXT/runtime/bin/freefall-linux"
 # The floating bar and the confirmation card (run on the system's Python with GTK 3).
 install -D -m 0644 "$ROOT/clients/linux/packaging/overlay/freefall_overlay.py" "$EXT/runtime/overlay/freefall_overlay.py"
+# The self-test's test app (same system Python as the bar).
+install -D -m 0644 "$ROOT/clients/linux/packaging/fixture/freefall_fixture.py" "$EXT/runtime/fixture/freefall_fixture.py"
 tar -xzf "$(fetch "$PYTHON")" -C "$EXT/runtime/brain" # extracts python/
 
 echo "3/5 brain and its pinned dependencies (wheels only)"

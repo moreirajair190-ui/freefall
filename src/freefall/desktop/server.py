@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -30,7 +31,7 @@ from .supervisor import ClientFailed, Halted, Scope, Supervisor
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
@@ -63,6 +64,48 @@ def pick_fixture_elements(lines: list[str]) -> tuple[int | None, int | None]:
         if button is None and role == "button" and "Press me" in line:
             button = n
     return field, button
+
+
+# What Claude may pass as `app` to mean "no app": the tool says "none for the
+# full screen", and a model takes that as the word as often as as null.
+FULL_SCREEN_WORDS = {
+    "", "none", "null", "nenhum", "nenhuma", "full screen", "fullscreen", "screen", "desktop",
+    "tela", "tela inteira", "tela cheia", "a tela inteira", "area de trabalho", "área de trabalho",
+}  # fmt: skip
+# The client's stderr line when a target app has no element list (lib.rs).
+NO_ELEMENTS_MARK = "cannot be listed, only its picture"
+
+
+def app_or_none(app: str | None) -> str | None:
+    """The app name, or None when it names the full screen."""
+    if app is None:
+        return None
+    name = " ".join(str(app).split())
+    return None if name.casefold() in FULL_SCREEN_WORDS else name
+
+
+def explain(message: str, mode: str) -> str:
+    """A client failure with what to do about it, for Claude to act on."""
+    low = message.lower()
+    if "at-spi" in low or "accessibility" in low:
+        return (
+            f"{message}. What to do: run freefall_selftest for the full diagnosis; meanwhile "
+            + (
+                'the app still works by picture with mode="drive" (real mouse and keyboard). '
+                if mode == "background"
+                else ""
+            )
+            + "If the selftest also fails on accessibility, ask the user to close Claude Desktop completely "
+            "and open it again, and to check that the at-spi2-core package is installed."
+        )
+    if "no graphical session" in low or "$display" in low:
+        return (
+            f"{message}. The extension found no screen: ask the user to close Claude Desktop completely and "
+            "open it again from the desktop's menu (not from a terminal over SSH)."
+        )
+    if "composite" in low or "damage" in low:
+        return f'{message}. Work on the full screen instead: freefall_target with no app and mode="drive".'
+    return message
 
 
 def _wants_image(image: ImageChoice) -> bool | None:
@@ -127,6 +170,19 @@ class Desktop:
             elements=len(elements),
             truncated=data["truncated"],
         )
+        if data["target"] and not elements:
+            if any(NO_ELEMENTS_MARK in e for e in self.sup.errors):
+                info["elements_note"] = (
+                    "this app's buttons and fields cannot be listed here (the accessibility bus did not answer): "
+                    "work from the picture with coordinates and the keyboard, in drive mode. "
+                    "freefall_selftest says why."
+                )
+            else:
+                info["elements_note"] = (
+                    "this app lists no buttons or fields (some apps do not offer them, or the window is still "
+                    "opening: look once more). Without them background mode cannot act here: work from the "
+                    "picture with coordinates and the keyboard, in drive mode."
+                )
         if note:
             info = {**note, **info}
         text = json.dumps(info, ensure_ascii=False)
@@ -260,6 +316,7 @@ class Desktop:
 
     async def target(self, app: str | None = None, mode: Mode = "dry-run", image: ImageChoice = "auto") -> list:
         self.sup.touch()
+        app = app_or_none(app)
         if refused := self.settings.refusal(mode):
             return self._error(refused)
         if mode == "background" and not app:
@@ -267,6 +324,7 @@ class Desktop:
         if self.sup.halted and not await self.sup.resume():
             return self._error(str(Halted()))
         await self.bar.show("working", f"Abrindo {app}" if app else "Olhando a tela inteira", mode=mode, app=app)
+        before = self.scope
         try:
             bound = await self._bind(app) if app else None
             self.scope = Scope(bound, mode)
@@ -275,8 +333,11 @@ class Desktop:
             await self.bar.show("idle", "Pronto", app=bound)
             return out
         except (Halted, ClientFailed, ValueError, RuntimeError) as exc:
-            await self.bar.show("idle", "Não deu certo")
-            return self._error(str(exc))
+            # A scope that never started is not the scope: the next look
+            # must not retry it (and fail the same way) on its own.
+            self.scope = Scope(before.app, "dry-run") if isinstance(exc, ClientFailed) else before
+            await self.bar.show("idle", "Não deu certo", mode=self.scope.mode, app=self.scope.app)
+            return self._error(explain(str(exc), mode))
 
     async def validate(self, s, lines: list[str]) -> list[dict]:
         """Each line through the brain's own parser, against the newest
@@ -396,6 +457,19 @@ class Desktop:
         done["next"] = "it opens in a moment: freefall_target the app (or freefall_apps) to work in it"
         return [TextContent(type="text", text=json.dumps(done, ensure_ascii=False))]
 
+    async def write_file(self, path: str, text: str) -> dict:
+        """A new text file in the home folder; nothing is ever replaced."""
+        self.sup.touch()
+        if refused := self.settings.refusal("background"):
+            return dict(error="saving a file acts on the computer. " + refused)
+        try:
+            done = await asyncio.to_thread(self.files.write, path, text)
+        except (ValueError, OSError) as exc:
+            return dict(error=str(exc))
+        await self.bar.show("idle", f"Salvou {done['saved'].rsplit('/', 1)[-1]}")
+        done["next"] = "freefall_open with this path shows it to the user in its app"
+        return done
+
     async def recent_files(self, folder: str = "downloads", query: str | None = None, limit: int = 20) -> dict:
         self.sup.touch()
         try:
@@ -439,10 +513,13 @@ class Desktop:
 
     async def selftest(self) -> dict:
         """1. The full screen: the client starts and a frame comes back.
-        2. The test app packaged next to the client (Windows): its elements
-        are read, its password field is not listed, and, when the user's
-        "Permitir ações reais" switch is on, text typed by element reaches it
-        in background mode without the real mouse. Only the test app is
+        2. The session (Linux): the display server, the window list and the
+        accessibility bus that background mode needs, with what to do when
+        one is missing.
+        3. The test app packaged with the extension: its elements are read,
+        its password field is not listed, and, when the user's "Permitir
+        ações reais" switch is on, text typed by element reaches it in
+        background mode without the real mouse. Only the test app is
         touched; it closes afterwards."""
         self.sup.touch()
         report: dict = dict(version=VERSION, client=self.sup.client[-1], platform=self.apps.platform)
@@ -451,28 +528,67 @@ class Desktop:
             return report
         before = self.scope
         failed = False
+        advice: list[str] = []
         try:
             s = await self.sup.ensure(Scope(None, "dry-run"))
             data = await s.call("look")
             report["capture"] = dict(ok=True, frame=data["seq"], size=[data["width"], data["height"]])
         except (ClientFailed, ValueError) as exc:
             report["capture"] = dict(ok=False, error=str(exc))
+            advice.append(explain(str(exc), "dry-run"))
             failed = True
+        await self.sup.stop_client()
+        session = await self.sup.doctor()
+        accessible = True
+        if session is not None:
+            completed = os.environ.get("FREEFALL_DESKTOP_SESSION_NOTE")
+            if completed:
+                session["completed_by_the_extension"] = completed.split(",")
+            report["session"] = session
+            a11y = session.get("accessibility") or {}
+            accessible = bool(a11y.get("ok"))
+            if "error" in session:
+                failed = True
+            elif not accessible:
+                failed = True
+                advice.append(
+                    "The accessibility bus did not answer, so background mode (acting inside one app, and "
+                    "typing into it) will not work; drive mode and the direct tools do. Ask the user to close "
+                    "Claude Desktop completely and open it again; if it stays like this, to run "
+                    "`sudo apt install at-spi2-core` and log in again."
+                )
+            if session.get("display") == "wayland":
+                advice.append(
+                    "This is a Wayland session: the window list and background capture are limited. The X11 "
+                    "session (chosen on the login screen) works fully."
+                )
         fixture = self.sup.fixture()
         if fixture is None:
             report["test_app"] = "not packaged here: skipped"
+        elif not accessible:
+            report["test_app"] = "skipped: it needs the accessibility bus"
         elif not failed:
             report["test_app"] = result = await self._selftest_fixture(fixture)
             failed = result.get("ok") is False
+            if failed and not result.get("elements"):
+                advice.append(
+                    "The test app opened but none of its buttons or fields could be read. Ask the user to turn "
+                    "on accessibility support in the desktop's settings (or to run `gsettings set "
+                    "org.gnome.desktop.interface toolkit-accessibility true`) and to log in again."
+                )
         self.scope = Scope(before.app, "dry-run")
         await self.sup.stop_client()
+        if advice:
+            report["advice"] = advice
         report["result"] = "failed" if failed else "ok"
         return report
 
-    async def _selftest_fixture(self, fixture: str) -> dict:
+    async def _selftest_fixture(self, fixture: str | list[str]) -> dict:
         out: dict = {}
         proc = await asyncio.create_subprocess_exec(
-            fixture,
+            *([fixture] if isinstance(fixture, str) else fixture),
+            # The test app must offer its elements whatever the session says.
+            env={k: v for k, v in os.environ.items() if k not in ("NO_AT_BRIDGE", "GTK_A11Y")},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -561,8 +677,8 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
 
     @m.tool(annotations=CHANGES)
     async def freefall_target(app: str | None = None, mode: Mode = "dry-run", image: ImageChoice = "auto"):
-        """Choose where to work and how. app: a program or app name (opened if not open), or
-        none for the full screen. mode: dry-run (touches nothing), background (inside the app,
+        """Choose where to work and how. app: a program or app name (opened if not open); leave it
+        out (or "none") for the full screen. mode: dry-run (touches nothing), background (inside the app,
         without the user's mouse) or drive (real mouse and keyboard). Returns what freefall_look does."""
         return await desktop.target(app, mode, image)
 
@@ -599,9 +715,18 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
         Only files in the user's home folder, never hidden folders."""
         return await desktop.read_file(path, pages)
 
+    @m.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+    async def freefall_write(path: str, text: str) -> dict:
+        """Save text as a new file in the user's home folder: notes, a summary, a list, a CSV
+        (.txt, .md, .csv, .tsv, .json). A bare name ("resumo.md") goes to the documents folder.
+        Never replaces a file: a taken name gets a number. Far surer than typing into an editor."""
+        return await desktop.write_file(path, text)
+
     @m.tool(annotations=READ_ONLY)
     async def freefall_selftest() -> dict:
-        """Check this installation: the client starts and a screen frame comes back."""
+        """Check this installation: a screen frame comes back, the session's window list and
+        accessibility bus answer, and the packaged test app can be read and typed into.
+        `advice` says what to tell the user when something is missing."""
         return await desktop.selftest()
 
     return m

@@ -41,6 +41,25 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("x11: {err}")
 }
 
+/// A text property of the root window (`AT_SPI_BUS`, where the
+/// accessibility bus launcher leaves its address on X11), if set.
+pub fn root_string_property(name: &str) -> Option<String> {
+    let (conn, screen) = RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let atom = conn.intern_atom(true, name.as_bytes()).ok()?.reply().ok()?.atom;
+    if atom == x11rb::NONE {
+        return None;
+    }
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::ANY, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    let text = String::from_utf8_lossy(&reply.value);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 struct Atoms {
     client_list_stacking: u32,
     client_list: u32,

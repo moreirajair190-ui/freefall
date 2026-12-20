@@ -147,6 +147,12 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
+/// Why a target app shows no element list (stderr, after "warning: ").
+pub const NO_ELEMENTS_NOTE: &str = "the app's buttons and fields cannot be listed, only its picture";
+/// Why background mode cannot start without the accessibility bus.
+pub const NO_ACCESSIBILITY: &str =
+    "background mode acts through the app's buttons and fields (AT-SPI), which cannot be reached";
+
 /// Helper commands for Freefall for Claude (`freefall desktop`), run alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Helper {
@@ -155,6 +161,10 @@ pub enum Helper {
     /// `--dialog TEXT`: a Yes/No question; exit 0 for Yes, 1 for No (or no
     /// answer within `DIALOG_TIMEOUT_S`), 2 where no dialog can be shown.
     Dialog(String),
+    /// `--doctor`: what this session offers, as JSON on stdout: the display
+    /// server, whether X11 answers and whether the accessibility bus does
+    /// (with how many apps are on it). Touches nothing.
+    Doctor,
 }
 
 /// A question unanswered this long is a No (the brain waits 60 s).
@@ -168,6 +178,8 @@ pub fn helper(args: &[String]) -> Option<Result<Helper, String>> {
     match args.first().map(String::as_str) {
         Some("--list-windows") if args.len() == 1 => Some(Ok(Helper::ListWindows)),
         Some("--list-windows") => Some(Err("--list-windows takes no other arguments".into())),
+        Some("--doctor") if args.len() == 1 => Some(Ok(Helper::Doctor)),
+        Some("--doctor") => Some(Err("--doctor takes no other arguments".into())),
         Some("--dialog") => Some(match args {
             [_, text] if !text.trim().is_empty() => Ok(Helper::Dialog(dialog_text(text))),
             _ => Err("--dialog takes one non-empty question".into()),
@@ -312,6 +324,7 @@ pub fn windows_json(windows: &[winlist::Listed]) -> String {
 fn run_helper(h: Helper) -> i32 {
     match h {
         Helper::ListWindows => list_windows(),
+        Helper::Doctor => doctor(),
         Helper::Dialog(text) => match ask(&text) {
             Some(true) => 0,
             Some(false) => 1,
@@ -336,6 +349,38 @@ fn list_windows() -> i32 {
             2
         }
     }
+}
+
+/// `--doctor` as JSON. `x11` and `accessibility` are `Ok(detail)` or the error.
+pub fn doctor_json(display: &str, x11: Result<usize, String>, accessibility: Result<usize, String>) -> String {
+    use freefall_client_core::serde_json::{Value, json};
+    let part = |r: Result<usize, String>, count: &str| -> Value {
+        match r {
+            Ok(n) => json!({"ok": true, count: n}),
+            Err(err) => json!({"ok": false, "error": err}),
+        }
+    };
+    json!({"display": display, "x11": part(x11, "windows"), "accessibility": part(accessibility, "apps")}).to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn doctor() -> i32 {
+    use crate::display::DisplayServer;
+    let display = match display::detect(&|k| std::env::var(k).ok()) {
+        DisplayServer::X11 => "x11",
+        DisplayServer::Wayland => "wayland",
+        DisplayServer::None => "none",
+    };
+    let x = x11::X11::connect().map(|x| winlist::listed(&x.raw_windows(), my_uid()).len());
+    let a11y = atspi_dbus::DbusSource::connect().map(|mut source| source.app_names().len());
+    println!("{}", doctor_json(display, x, a11y));
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn doctor() -> i32 {
+    eprintln!("this helper runs on Linux only");
+    2
 }
 
 #[cfg(target_os = "linux")]
@@ -478,26 +523,35 @@ mod linux {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
-        // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on.
+        // AT-SPI only with a target app: full screen reads no app's tree, so
+        // it neither connects to the accessibility bus nor turns it on.
+        // Without the bus, X11 still finds the app by its windows: dry-run
+        // and drive go on with the picture alone (no element list), and
+        // only background, which acts through the elements, is refused.
         let mut atspi = match private {
-            Some(_) => Some(
-                atspi_dbus::DbusSource::connect()
-                    .map_err(|err| format!("Private mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
-            ),
+            Some(_) => match atspi_dbus::DbusSource::connect() {
+                Ok(source) => Some(source),
+                Err(err) if server == DisplayServer::X11 && mode != Mode::Background => {
+                    eprintln!("warning: {NO_ELEMENTS_NOTE}: {err}");
+                    None
+                }
+                Err(err) => return Err(format!("{NO_ACCESSIBILITY}: {err}")),
+            },
             None => None,
         };
         match server {
             DisplayServer::None => Err("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)".into()),
             DisplayServer::X11 => {
                 let x = x11::X11::connect()?;
-                let target = match (private, atspi.as_mut()) {
-                    (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
+                let target = match private {
+                    Some(name) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
                         let mut candidates = x.candidates(&probe);
-                        candidates.extend(atspi_candidates(a, &probe));
+                        if let Some(a) = atspi.as_mut() {
+                            candidates.extend(atspi_candidates(a, &probe));
+                        }
                         candidates
                     })?),
-                    _ => None,
+                    None => None,
                 };
                 let capture = x11::X11Capture::new(x, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
@@ -612,7 +666,15 @@ mod tests {
         );
         assert!(matches!(helper(&s(&["--dialog", "  "])), Some(Err(_))));
         assert!(matches!(helper(&s(&["--dialog"])), Some(Err(_))));
+        assert_eq!(helper(&s(&["--doctor"])), Some(Ok(Helper::Doctor)));
+        assert!(matches!(helper(&s(&["--doctor", "x"])), Some(Err(_))));
         assert_eq!(helper(&s(&["--stay"])), None);
+        let v: freefall_client_core::serde_json::Value =
+            freefall_client_core::serde_json::from_str(&doctor_json("x11", Ok(3), Err("no bus".into()))).unwrap();
+        assert_eq!(v["display"], "x11");
+        assert_eq!(v["x11"]["windows"], 3);
+        assert_eq!(v["accessibility"]["ok"], false);
+        assert_eq!(v["accessibility"]["error"], "no bus");
     }
 
     #[test]

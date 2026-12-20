@@ -40,20 +40,41 @@ if (!windows) {
 }
 
 // Claude Desktop no Linux inicia as extensões sem as variáveis da sessão
-// gráfica (DISPLAY e as demais): sem elas o cliente não acha a tela ("no
-// graphical session", visto no Linux Mint em 19/12/2026). Elas vêm, nesta
-// ordem, de um processo acima deste (o próprio Claude Desktop), de um
-// processo da sessão do mesmo usuário (cinnamon-session, gnome-shell...) ou,
-// por último, do soquete do X e do barramento padrão. Só as que faltam.
+// gráfica: DISPLAY e as demais faltam ("no graphical session", visto no
+// Linux Mint em 19/12/2026) e o barramento da sessão chega desligado
+// (DBUS_SESSION_BUS_ADDRESS=disabled:, que quebrou a acessibilidade na
+// 0.4.1: "unsupported transport 'disabled'"). Cada variável que falta, ou
+// que veio com um valor que não serve, é completada a partir, nesta ordem,
+// de um processo acima deste (o próprio Claude Desktop), de um processo da
+// sessão do mesmo usuário (cinnamon-session, gnome-shell...) e, por último,
+// do soquete do X e do barramento padrão. O que já serve fica como está.
 const SESSION_VARS = [
   "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
   "XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-  "XDG_DATA_DIRS", "LANG", "LANGUAGE",
+  "AT_SPI_BUS_ADDRESS", "XDG_DATA_DIRS", "LANG", "LANGUAGE",
 ];
 const SESSION_PROCS = [
-  "cinnamon-session", "cinnamon", "gnome-session-binary", "gnome-shell", "xfce4-session",
-  "plasmashell", "ksmserver", "mate-session", "lxqt-session", "budgie-wm", "muffin", "nemo-desktop",
+  "cinnamon-session", "cinnamon-session-binary", "cinnamon", "gnome-session-binary", "gnome-shell",
+  "xfce4-session", "plasmashell", "ksmserver", "mate-session", "lxqt-session", "budgie-wm", "muffin",
+  "nemo-desktop", "at-spi-bus-launcher", "at-spi-bus-laun",
 ];
+// O soquete de um endereço "unix:path=/run/user/1000/bus,guid=..." (ou null).
+const busSocket = (addr) => {
+  const m = /^unix:(?:.*,)?path=([^,;]+)/.exec(addr || "");
+  return m ? m[1] : null;
+};
+// Um valor que serve: não vazio; um barramento que existe e não é "disabled:";
+// um arquivo de autorização do X que existe.
+const usable = (k, v) => {
+  if (!v || !String(v).trim()) return false;
+  if (k === "DBUS_SESSION_BUS_ADDRESS" || k === "AT_SPI_BUS_ADDRESS") {
+    if (/^disabled/i.test(v)) return false;
+    const sock = busSocket(v);
+    return sock ? fs.existsSync(sock) : true;
+  }
+  if (k === "XAUTHORITY" || k === "XDG_RUNTIME_DIR") return fs.existsSync(v);
+  return true;
+};
 const readEnviron = (pid) => {
   try {
     const out = {};
@@ -73,36 +94,39 @@ const parentOf = (pid) => {
 const ownerOf = (pid) => {
   try { return fs.statSync(`/proc/${pid}`).uid; } catch (_) { return -1; }
 };
-const graphical = (e) => e && (e.DISPLAY || e.WAYLAND_DISPLAY);
-function sessionEnv() {
+const graphical = (e) => !!e && (usable("DISPLAY", e.DISPLAY) || usable("WAYLAND_DISPLAY", e.WAYLAND_DISPLAY));
+// De onde as variáveis podem vir, a melhor fonte primeiro.
+function sessionSources() {
+  const sources = [];
   // 1. Os processos acima deste.
   let pid = process.ppid;
   for (let i = 0; i < 16 && pid > 1; i++) {
     const e = readEnviron(pid);
-    if (graphical(e)) return { from: `processo ${pid} acima da extensão`, env: e };
+    if (e) sources.push({ from: `processo ${pid} acima da extensão`, env: e });
     pid = parentOf(pid);
   }
-  // 2. Um processo da sessão gráfica do mesmo usuário.
+  // 2. Os processos da sessão gráfica do mesmo usuário: primeiro os do
+  // próprio ambiente (cinnamon-session...), depois qualquer programa com
+  // tela e barramento, e por fim qualquer um com tela.
   const uid = process.getuid();
-  let any = null;
+  const named = [], withBus = [], withScreen = [];
   let pids = [];
   try { pids = fs.readdirSync("/proc").filter((d) => /^\d+$/.test(d)); } catch (_) {}
   for (const p of pids) {
-    if (ownerOf(p) !== uid) continue;
+    if (Number(p) === process.pid || ownerOf(p) !== uid) continue;
     let comm = "";
     try { comm = fs.readFileSync(`/proc/${p}/comm`, "utf8").trim(); } catch (_) { continue; }
     const preferred = SESSION_PROCS.includes(comm);
-    if (!preferred && any && any.bus) continue;
+    if (!preferred && withBus.length >= 4 && withScreen.length >= 4) continue;
     const e = readEnviron(p);
     if (!graphical(e)) continue;
-    if (preferred) return { from: `${comm} (${p})`, env: e };
-    // A program of the session (with its D-Bus, which accessibility needs)
-    // over the X server's own process (which has none).
-    if (!any || (!any.bus && e.DBUS_SESSION_BUS_ADDRESS)) {
-      any = { from: `${comm} (${p})`, env: e, bus: !!e.DBUS_SESSION_BUS_ADDRESS };
-    }
+    const src = { from: `${comm} (${p})`, env: e };
+    if (preferred) named.push(src);
+    else if (usable("DBUS_SESSION_BUS_ADDRESS", e.DBUS_SESSION_BUS_ADDRESS)) withBus.push(src);
+    else withScreen.push(src);
   }
-  if (any) return any;
+  named.sort((a, b) => SESSION_PROCS.indexOf(a.from.split(" ")[0]) - SESSION_PROCS.indexOf(b.from.split(" ")[0]));
+  sources.push(...named, ...withBus.slice(0, 4), ...withScreen.slice(0, 4));
   // 3. O soquete do X e o barramento padrão.
   const e = {};
   try {
@@ -118,25 +142,44 @@ function sessionEnv() {
   }
   const xa = path.join(os.homedir(), ".Xauthority");
   if (fs.existsSync(xa)) e.XAUTHORITY = xa;
-  return graphical(e) ? { from: "soquetes da sessão", env: e } : null;
+  sources.push({ from: "soquetes da sessão", env: e });
+  return sources;
+}
+// Completa `env` e devolve o que mudou ("VAR=valor (de onde)").
+function completeSession(env) {
+  const changed = [];
+  let sources = null;
+  const hadScreen = graphical(env);
+  for (const k of SESSION_VARS) {
+    if (usable(k, env[k])) continue;
+    // Com uma tela já dada, a outra (WAYLAND_DISPLAY ou DISPLAY) não é inventada.
+    if (hadScreen && (k === "DISPLAY" || k === "WAYLAND_DISPLAY" || k === "XDG_SESSION_TYPE")) continue;
+    const bad = env[k];
+    sources = sources || sessionSources();
+    // A tela e o tipo de sessão vêm de quem tem tela; o resto, de qualquer fonte.
+    const hit = sources.find((s) => usable(k, s.env[k]));
+    if (hit) {
+      env[k] = hit.env[k];
+      changed.push(`${k}=${hit.env[k]} (${hit.from}${bad ? `; era "${bad}"` : ""})`);
+    } else if (bad !== undefined && !usable(k, bad)) {
+      // Um valor que não serve atrapalha mais do que a falta dele.
+      delete env[k];
+      changed.push(`${k} removida (era "${bad}")`);
+    }
+  }
+  return changed;
 }
 
 const env = { ...process.env };
-if (!windows && !graphical(env)) {
-  const found = sessionEnv();
-  if (found) {
-    const added = [];
-    for (const k of SESSION_VARS) {
-      if (!env[k] && found.env[k]) { env[k] = found.env[k]; added.push(`${k}=${found.env[k]}`); }
-    }
-    const bus = `/run/user/${process.getuid()}/bus`;
-    if (!env.DBUS_SESSION_BUS_ADDRESS && fs.existsSync(bus)) {
-      env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${bus}`;
-      added.push(`DBUS_SESSION_BUS_ADDRESS=unix:path=${bus}`);
-    }
-    log(`sessão gráfica de ${found.from}: ${added.join(" ")}`);
-  } else {
-    log("nenhuma sessão gráfica encontrada: só as ferramentas de arquivos e links vão funcionar");
+if (!windows) {
+  try {
+    const changed = completeSession(env);
+    if (changed.length) log(`sessão gráfica completada: ${changed.join(" | ")}`);
+    if (!graphical(env)) log("nenhuma sessão gráfica encontrada: só as ferramentas de arquivos e links vão funcionar");
+    // O servidor mostra isto no autoteste (freefall_selftest).
+    env.FREEFALL_DESKTOP_SESSION_NOTE = changed.filter((c) => c.includes("=")).map((c) => c.split("=")[0]).join(",");
+  } catch (e) {
+    log(`erro ao procurar a sessão gráfica: ${e.message}`);
   }
 }
 // Nunca herdados: o cérebro desta extensão cria o próprio token, e o

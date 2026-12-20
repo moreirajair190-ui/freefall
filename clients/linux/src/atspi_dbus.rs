@@ -35,39 +35,83 @@ pub struct DbusSource {
 }
 
 impl DbusSource {
-    /// Connect to the accessibility bus (its address comes from the session
-    /// bus), turning toolkit accessibility on for apps that wait for it.
-    /// Called only for Private mode (an element table of the bound target);
+    /// Connect to the accessibility bus, turning toolkit accessibility on
+    /// for apps that wait for it. Called only when a target app is bound;
     /// full-screen sessions never connect, so they never switch it on.
+    ///
+    /// The bus address is looked for in every place a desktop keeps it,
+    /// because a launcher may start this client with a broken environment
+    /// (Claude Desktop on Linux passes `DBUS_SESSION_BUS_ADDRESS=disabled:`,
+    /// seen on Linux Mint 19/12/2026): `AT_SPI_BUS_ADDRESS`, then
+    /// `org.a11y.Bus.GetAddress` on the session bus (the environment's, else
+    /// the user's standard socket), then the `AT_SPI_BUS` property the bus
+    /// launcher leaves on the X root window.
     pub fn connect() -> Result<DbusSource, String> {
-        let session = Connection::session().map_err(e)?;
-        // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
-        // trees once an assistive technology is announced. Best effort.
-        let _ = session.call_method(
-            Some("org.a11y.Bus"),
-            "/org/a11y/bus",
-            Some("org.freedesktop.DBus.Properties"),
-            "Set",
-            &("org.a11y.Status", "IsEnabled", Value::from(true)),
-        );
-        let address: String = session
-            .call_method(
-                Some("org.a11y.Bus"),
-                "/org/a11y/bus",
-                Some("org.a11y.Bus"),
-                "GetAddress",
-                &(),
-            )
-            .map_err(e)?
-            .body()
-            .deserialize()
-            .map_err(e)?;
-        let conn = zbus::blocking::connection::Builder::address(address.as_str())
-            .map_err(e)?
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(e)?;
-        Ok(DbusSource { conn })
+        let env = |k: &str| std::env::var(k).ok();
+        let mut tried: Vec<String> = Vec::new();
+        let mut addresses: Vec<(String, &'static str)> = Vec::new();
+        if let Some(a) = env("AT_SPI_BUS_ADDRESS").filter(|a| usable_address(a)) {
+            addresses.push((a, "AT_SPI_BUS_ADDRESS"));
+        }
+        let mut session_ok = false;
+        for candidate in session_bus_candidates(&env, crate::my_uid()) {
+            match session_at(&candidate) {
+                Ok(session) => {
+                    session_ok = true;
+                    // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose
+                    // their trees once an assistive technology is announced.
+                    // Best effort.
+                    let _ = session.call_method(
+                        Some("org.a11y.Bus"),
+                        "/org/a11y/bus",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Set",
+                        &("org.a11y.Status", "IsEnabled", Value::from(true)),
+                    );
+                    let got: Result<String, String> = session
+                        .call_method(
+                            Some("org.a11y.Bus"),
+                            "/org/a11y/bus",
+                            Some("org.a11y.Bus"),
+                            "GetAddress",
+                            &(),
+                        )
+                        .map_err(e)
+                        .and_then(|m| m.body().deserialize().map_err(e));
+                    match got {
+                        Ok(a) if usable_address(&a) => {
+                            addresses.push((a, "the session bus"));
+                            break;
+                        }
+                        Ok(a) => tried.push(format!("the session bus gave an unusable address {a:?}")),
+                        Err(err) => tried.push(format!("org.a11y.Bus on the session bus: {err}")),
+                    }
+                }
+                Err(err) => tried.push(format!("session bus {candidate}: {err}")),
+            }
+        }
+        if let Some(a) = crate::x11::root_string_property("AT_SPI_BUS").filter(|a| usable_address(a)) {
+            addresses.push((a, "the X root window"));
+        }
+        for (address, from) in &addresses {
+            let built = zbus::blocking::connection::Builder::address(address.as_str())
+                .map_err(e)
+                .and_then(|b| b.method_timeout(CALL_TIMEOUT).build().map_err(e));
+            match built {
+                Ok(conn) => return Ok(DbusSource { conn }),
+                Err(err) => tried.push(format!("accessibility bus from {from}: {err}")),
+            }
+        }
+        if tried.is_empty() {
+            tried.push("no session bus and no accessibility bus address was found".into());
+        }
+        let hint = if session_ok {
+            "the accessibility service (at-spi2-core) is not answering: check that the package is installed and \
+             that accessibility is on in the desktop's settings"
+        } else {
+            "this program was started without the desktop session's D-Bus"
+        };
+        Err(format!("{hint} ({})", tried.join("; ")))
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -213,6 +257,43 @@ impl Source for DbusSource {
     }
 }
 
+fn session_at(address: &str) -> Result<Connection, String> {
+    zbus::blocking::connection::Builder::address(address)
+        .map_err(e)?
+        .method_timeout(CALL_TIMEOUT)
+        .build()
+        .map_err(e)
+}
+
+/// An address a connection can be opened on: not empty and not the
+/// `disabled:` some launchers put in `DBUS_SESSION_BUS_ADDRESS`.
+pub fn usable_address(address: &str) -> bool {
+    let a = address.trim();
+    !a.is_empty() && !a.to_ascii_lowercase().starts_with("disabled")
+}
+
+/// Where the session bus may be, best first: the environment's address when
+/// it is usable, then the user's standard socket (`$XDG_RUNTIME_DIR/bus`,
+/// `/run/user/UID/bus`). No duplicates.
+pub fn session_bus_candidates(env: &dyn Fn(&str) -> Option<String>, uid: u32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |a: String| {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+    if let Some(a) = env("DBUS_SESSION_BUS_ADDRESS").filter(|a| usable_address(a)) {
+        add(a.trim().to_string());
+    }
+    if let Some(dir) = env("XDG_RUNTIME_DIR").filter(|d| !d.trim().is_empty()) {
+        add(format!("unix:path={}/bus", dir.trim_end_matches('/')));
+    }
+    if uid != u32::MAX {
+        add(format!("unix:path=/run/user/{uid}/bus"));
+    }
+    out
+}
+
 /// The `length` EditableText.InsertText gets: bytes of UTF-8. at-spi2-atk
 /// hands it to GTK's `gtk_editable_insert_text`, which counts bytes, so a
 /// count of characters cut accented text short ("Acentuação: ç ã é." lost
@@ -225,6 +306,28 @@ pub fn insert_length(text: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_session_bus_falls_back_to_the_users_socket() {
+        // What Claude Desktop on Linux gives its extensions.
+        let env = |k: &str| match k {
+            "DBUS_SESSION_BUS_ADDRESS" => Some("disabled:".to_string()),
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000/".to_string()),
+            _ => None,
+        };
+        assert_eq!(session_bus_candidates(&env, 1000), vec!["unix:path=/run/user/1000/bus"]);
+        let good = |k: &str| match k {
+            "DBUS_SESSION_BUS_ADDRESS" => Some("unix:path=/tmp/dbus-x,guid=1".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            session_bus_candidates(&good, 1000),
+            vec!["unix:path=/tmp/dbus-x,guid=1", "unix:path=/run/user/1000/bus"]
+        );
+        assert!(session_bus_candidates(&|_| None, u32::MAX).is_empty());
+        assert!(!usable_address("disabled:") && !usable_address(" ") && !usable_address("Disabled"));
+        assert!(usable_address("unix:path=/run/user/1000/at-spi/bus_0"));
+    }
 
     #[test]
     fn insert_length_counts_utf8_bytes() {

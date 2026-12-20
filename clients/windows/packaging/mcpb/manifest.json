@@ -57,10 +57,11 @@
     { "name": "freefall_target", "description": "Escolhe o app (ou a tela inteira) e o modo; abre o app se preciso." },
     { "name": "freefall_act", "description": "Executa linhas de comando pelo portão de segurança." },
     { "name": "freefall_stop", "description": "Cancela, solta teclas e botões e volta ao modo Teste." },
-    { "name": "freefall_selftest", "description": "Diagnostica a instalação neste PC com o app de teste." },
+    { "name": "freefall_selftest", "description": "Diagnostica a instalação neste PC (tela, janelas, acessibilidade) com o app de teste." },
     { "name": "freefall_open", "description": "Abre um link no navegador, ou um arquivo ou pasta no app padrão." },
     { "name": "freefall_files", "description": "Arquivos mais recentes de uma pasta (Downloads, Documentos...)." },
-    { "name": "freefall_read", "description": "Traz para a conversa o texto de um PDF ou documento, ou uma imagem." }
+    { "name": "freefall_read", "description": "Traz para a conversa o texto de um PDF ou documento, ou uma imagem." },
+    { "name": "freefall_write", "description": "Salva um texto como arquivo novo na sua pasta pessoal, sem substituir nada." }
   ],
   "compatibility": { "platforms": ["@PLATFORM@"], "runtimes": { "node": ">=18.0.0" } }
 }
