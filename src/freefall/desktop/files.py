@@ -115,6 +115,21 @@ class Files:
         if key in ("home", "~", "pasta pessoal", "inicio"):
             return self.home
         key = FOLDER_NAMES.get(key, key)
+        if key in FOLDER_KEYS and self.platform == "win32":
+            # Where Windows says the folder is (OneDrive may hold Desktop,
+            # Documents and Pictures), when that is inside the home folder.
+            known = windows_known_folder(key)
+            if known is not None and known.is_dir():
+                try:
+                    known.resolve().relative_to(self.home.resolve())
+                    return known
+                except (OSError, ValueError):
+                    pass
+            for base in (self.home, self.home / "OneDrive"):
+                for sub in FOLDER_FALLBACK[key]:
+                    if (base / sub).is_dir():
+                        return base / sub
+            raise ValueError(f"there is no {key} folder in the home folder")
         if key in FOLDER_KEYS:
             dirs = {}
             cfg = self.home / ".config" / "user-dirs.dirs"
@@ -383,6 +398,55 @@ class Files:
 
 _SITE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?::\d{2,5})?(?:[/?#]\S*)?$")
 _FILE_ENDINGS = {"pdf", "docx", "doc", "odt", "xlsx", "xls", "ods", "pptx", "ppt", "odp", "zip", "mp3", "mp4", "mkv"}
+
+
+# KNOWNFOLDERID of each named folder.
+_KNOWN_FOLDERS = {
+    "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "pictures": "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+    "music": "{4BD8D571-6D19-48D3-BE97-422220080E43}",
+    "videos": "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+}
+
+
+def windows_known_folder(key: str) -> Path | None:
+    """The user's Downloads, Desktop... as Windows has them (SHGetKnownFolderPath).
+    None off Windows or when Windows does not answer."""
+    if sys.platform != "win32" or key not in _KNOWN_FOLDERS:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("a", wintypes.DWORD),
+                ("b", wintypes.WORD),
+                ("c", wintypes.WORD),
+                ("d", ctypes.c_ubyte * 8),
+            ]
+
+        guid = GUID()
+        ole32 = ctypes.WinDLL("ole32")
+        shell32 = ctypes.WinDLL("shell32")
+        if ole32.CLSIDFromString(ctypes.c_wchar_p(_KNOWN_FOLDERS[key]), ctypes.byref(guid)) != 0:
+            return None
+        found = ctypes.c_wchar_p()
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(GUID),
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_wchar_p),
+        ]
+        ok = shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(found)) == 0
+        path = Path(found.value) if ok and found.value else None
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree(ctypes.cast(found, ctypes.c_void_p))
+        return path
+    except (OSError, AttributeError, ValueError):
+        return None
 
 
 def _plain(name: str) -> str:

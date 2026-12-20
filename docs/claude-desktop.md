@@ -63,6 +63,23 @@ Without that bus an app can still be targeted on X11 in dry-run and drive
 (picture only, `elements_note` in the look); only background is refused.
 `freefall-linux --doctor` prints what the session offers as JSON.
 
+## The floating capsule
+
+A small capsule shows what Claude is doing (the dot, one line, the mode, a
+round stop button). The user drags it anywhere and the place is remembered;
+with nothing new to say it shrinks to the dot and fades out. The stop button
+is the same as Esc twice. The server feeds it one JSON line per update
+(`desktop/overlay.py`).
+
+- Linux: `clients/linux/packaging/overlay/freefall_overlay.py`, GTK 3 and
+  cairo on the system's Python.
+- Windows: `clients/windows/packaging/overlay/freefall_overlay_win.py`,
+  drawn with Pillow into a layered window through ctypes, on the extension's
+  own Python. Where Windows allows it (10 2004 and later) the window is
+  excluded from screen captures, so Claude's screenshots do not show it.
+  `selfcheck` draws a few frames and says whether Windows accepted them; the
+  workflow runs it on the Windows runner with the bundled Python.
+
 `freefall_act` stops at the first denied or failed line and lists the lines
 that did not run. In dry-run, results say `ok` for lines the client only
 planned; the tool adds `simulated` so that is never mistaken for an action.

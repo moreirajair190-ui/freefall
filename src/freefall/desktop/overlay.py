@@ -1,12 +1,16 @@
-"""The floating bar (Linux): what Claude is doing, with a Parar button.
+"""The floating bar: what Claude is doing, with a stop button.
 
-The bar is a small GTK program (clients/linux/packaging/overlay) run on the
-system's own Python, which has PyGObject on Linux desktops; the brain's
-Python has no GTK. This module finds that Python, starts the bar, feeds it
-one JSON line per update and hears "stop" when the user presses Parar.
-Without GTK, or with the bar switched off, nothing is shown and nothing
-else changes. The same program draws the confirmation card: the client
-finds it through FREEFALL_OVERLAY_PYTHON and FREEFALL_OVERLAY_SCRIPT.
+On Linux the bar is a small GTK program (clients/linux/packaging/overlay)
+run on the system's own Python, which has PyGObject on Linux desktops; the
+brain's Python has no GTK. The same program draws the confirmation card:
+the client finds it through FREEFALL_OVERLAY_PYTHON and
+FREEFALL_OVERLAY_SCRIPT. On Windows the bar is drawn with Pillow in a
+layered window (clients/windows/packaging/overlay) and runs on the
+extension's own Python.
+
+This module finds the program, starts it, feeds it one JSON line per update
+and hears "stop" when the user presses the stop button. Where the bar
+cannot run, or is switched off, nothing is shown and nothing else changes.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from typing import Awaitable, Callable
 PYTHON_ENV = "FREEFALL_OVERLAY_PYTHON"
 SCRIPT_ENV = "FREEFALL_OVERLAY_SCRIPT"
 SCRIPT_NAME = "freefall_overlay.py"
+WINDOWS_SCRIPT_NAME = "freefall_overlay_win.py"
 PROBE = (
     "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('PangoCairo', '1.0'); "
     "gi.require_foreign('cairo'); import cairo; from gi.repository import Gtk, PangoCairo"
@@ -50,12 +55,12 @@ def gtk_python(candidates: list[str] | None = None, run=subprocess.run) -> str |
     return None
 
 
-def overlay_script(client: str) -> str | None:
-    """runtime/overlay/freefall_overlay.py next to runtime/bin/<client>."""
+def overlay_script(client: str, name: str = SCRIPT_NAME) -> str | None:
+    """runtime/overlay/<name> next to runtime/bin/<client>."""
     here = os.path.dirname(os.path.abspath(client))
     for p in (
-        os.path.join(here, "..", "overlay", SCRIPT_NAME),
-        os.path.join(here, SCRIPT_NAME),
+        os.path.join(here, "..", "overlay", name),
+        os.path.join(here, name),
     ):
         p = os.path.normpath(p)
         if os.path.isfile(p):
@@ -135,6 +140,8 @@ class Overlay:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                # Windows: python.exe is a console program; no black window.
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
             )
         except OSError as exc:
             self.failed = True
@@ -185,8 +192,16 @@ class Overlay:
 
 
 def setup(client: str, enabled: bool, log: Callable[[str], None]) -> tuple[str | None, str | None]:
-    """Find the bar's Python and script, and export them for the client's
-    confirmation card. (None, None) off Linux or without GTK."""
+    """Find the bar's Python and script; on Linux also export them for the
+    client's confirmation card. (None, None) where the bar cannot run."""
+    if sys.platform == "win32":
+        # Drawn with Pillow on the extension's own Python.
+        script = overlay_script(client, WINDOWS_SCRIPT_NAME)
+        if not script:
+            log("bar: off (no overlay script)")
+            return None, None
+        log(f"bar: {'on' if enabled else 'off by the user'} ({sys.executable})")
+        return (sys.executable, script) if enabled else (None, None)
     if sys.platform != "linux":
         return None, None
     script = overlay_script(client)

@@ -15,11 +15,11 @@
      out\freefall-claude-<version>.mcpb.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.7.0
+  pwsh clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.8.0
 #>
 param(
   [string] $HostPython = "python",
-  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.7.0",
+  [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$')] [string] $Version = "0.8.0",
   [string] $McpbVersion = "2.1.2"
 )
 
@@ -50,10 +50,20 @@ Copy-Item -LiteralPath (Join-Path $Stage "brain") -Destination (Join-Path $Ext "
 cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-fixture
 if ($LASTEXITCODE -ne 0) { throw "cargo build of the test app failed" }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-fixture.exe") -Destination (Join-Path $Ext "runtime\bin")
+# The floating capsule (drawn with Pillow on the bundled Python).
+New-Item -ItemType Directory -Force -Path (Join-Path $Ext "runtime\overlay") | Out-Null
+Copy-Item -LiteralPath (Join-Path $Here "overlay\freefall_overlay_win.py") -Destination (Join-Path $Ext "runtime\overlay")
 
 Write-Host "== check: start it as Claude Desktop does"
 & (Join-Path $Ext "runtime\brain\python\python.exe") -I -B (Join-Path $Src "check_mcpb.py") $Ext
 if ($LASTEXITCODE -ne 0) { throw "the extension did not pass check_mcpb.py" }
+
+Write-Host "== check: the floating capsule draws on this screen"
+# Informational here (a build machine may have no desktop session); the
+# workflow runs the same check as a required step.
+& (Join-Path $Ext "runtime\brain\python\python.exe") -I -B (Join-Path $Ext "runtime\overlay\freefall_overlay_win.py") selfcheck
+if ($LASTEXITCODE -ne 0) { Write-Warning "the capsule did not draw here (exit $LASTEXITCODE)" }
+Get-ChildItem -LiteralPath $Ext -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
 Write-Host "== mcpb pack ($McpbVersion)"
 $Bundle = Join-Path $Out "freefall-claude-$Version.mcpb"

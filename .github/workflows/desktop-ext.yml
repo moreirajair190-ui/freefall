@@ -91,7 +91,19 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the extension
         shell: pwsh
-        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.7.0
+        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.8.0
+      # The capsule on a real Windows desktop, with the Python that ships:
+      # a layered window, 1.5 s of frames, every one accepted by Windows.
+      - name: The floating capsule draws (bundled Python)
+        shell: pwsh
+        run: |
+          $ext = "clients/windows/packaging/out/freefall-claude"
+          $out = & "$ext/runtime/brain/python/python.exe" -I -B "$ext/runtime/overlay/freefall_overlay_win.py" selfcheck
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or "$out" -notmatch '^ok') { throw "the capsule did not draw" }
+          & "$ext/runtime/brain/python/python.exe" -I -B "$ext/runtime/overlay/freefall_overlay_win.py" demo
+          if ($LASTEXITCODE -ne 0) { throw "the capsule's demo failed" }
+          Get-ChildItem -LiteralPath $ext -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-claude-mcpb
@@ -123,7 +135,7 @@ jobs:
         run: |
           xvfb-run -a sh -c 'timeout 60 /usr/bin/python3 -I clients/linux/packaging/overlay/freefall_overlay.py demo'
       - name: Build the extension
-        run: clients/linux/packaging/build-mcpb.sh 0.7.0
+        run: clients/linux/packaging/build-mcpb.sh 0.8.0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-claude-mcpb-linux

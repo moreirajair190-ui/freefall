@@ -61,7 +61,8 @@ _WINDOWS = """- To open an app, prefer freefall_target with its name: it opens t
 - Freefall works with visible windows only: if an app is minimized, ask the user to restore it.
 - In drive, Claude Desktop's own window may cover the taskbar and other apps: look before clicking near the edges.
 - Shortcuts use ctrl. cmd (also called win) is the Windows key: press it alone, never in a shortcut. Use app menus by keyboard (the item's shortcut, or alt then the arrow keys and return).
-- In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt"."""
+- In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt".
+- freefall_files and freefall_write know where Windows keeps Downloads, Desktop and Documents, also when OneDrive holds them: use the names ("downloads", "documentos"), not a guessed path."""
 
 _LINUX = """- To open an app, prefer freefall_target with its name: it opens the app for you. Names of a kind of app work too: "bloco de notas" or "editor de texto" finds the text editor (xed on Linux Mint), "explorador" or "arquivos" the file manager (Nemo), "navegador" the browser, "terminal" the terminal.
 - Freefall works with visible windows only: if an app is minimized, ask the user to restore it.

@@ -46,7 +46,7 @@
     "show_bar": {
       "type": "boolean",
       "title": "Barra flutuante",
-      "description": "Mostra no alto da tela o que o Claude está fazendo, com o botão Parar (no Linux). Desligada, nada aparece; o Esc duas vezes continua parando tudo.",
+      "description": "Uma cápsula pequena mostra o que o Claude está fazendo, com o botão de parar. Arraste para onde quiser; ela lembra o lugar. Desligada, nada aparece; o Esc duas vezes continua parando tudo.",
       "default": true
     }
   },
