@@ -588,6 +588,186 @@ def test_read_takes_a_link_and_needs_the_users_switch(tmp_path):
     asyncio.run(run())
 
 
+# --- pictures: a region, an unchanged screen, what an action changed -----------
+
+
+def solid(color, size=(320, 200), marks=()) -> bytes:
+    import io
+
+    from PIL import Image, ImageDraw
+
+    im = Image.new("RGB", size, color)
+    for box, fill in marks:
+        ImageDraw.Draw(im).rectangle(box, fill=fill)
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+class StubRing:
+    def __init__(self, frames):
+        self.frames = list(frames)
+
+    def newest(self):
+        return self.frames[-1] if self.frames else None
+
+    async def wait_for(self, pred, timeout=None):
+        return any(pred(f) for f in self.frames)
+
+
+class StubSession:
+    """A session that answers `look` with the pictures it is given, in turn."""
+
+    def __init__(self, pictures, elements=(), target=None, mode="drive"):
+        self.pictures = list(pictures)
+        self.elements, self.target, self.mode = list(elements), target, mode
+        self.seq = 0
+        self.ring = StubRing([])
+
+    async def call(self, name, **kw):
+        assert name == "look"
+        self.seq += 1
+        import base64
+
+        from PIL import Image
+
+        raw = self.pictures[min(self.seq - 1, len(self.pictures) - 1)]
+        import io
+
+        w, h = Image.open(io.BytesIO(raw)).size
+        return dict(
+            jpeg=base64.b64encode(raw).decode(), seq=self.seq, width=w, height=h, mode=self.mode,
+            target=self.target, elements=list(self.elements), truncated=False,
+        )  # fmt: skip
+
+
+def test_the_same_screen_is_not_sent_twice_unless_asked(tmp_path):
+    async def run():
+        async with desktop(tmp_path) as d:
+            big = (1600, 900)
+            a = solid((40, 40, 46), big)
+            cursor = solid((40, 40, 46), big, marks=[((500, 300, 501, 317), (230, 230, 230))])  # a text cursor blinked
+            button = solid((40, 40, 46), big, marks=[((900, 500, 1000, 540), (80, 160, 240))])
+            s = StubSession([a, a, cursor, cursor, button, button])
+            first = await d._observe(s, None)
+            assert images(first) == 1 and text_of(first)["image"] is True
+            again = await d._observe(s, None)
+            assert images(again) == 0 and text_of(again)["image"] == "unchanged" and "image_note" in text_of(again)
+            assert images(await d._observe(s, None)) == 0, "a blinking cursor is the same screen"
+            assert images(await d._observe(s, True)) == 1, "asked for: sent anyway"
+            changed = await d._observe(s, None)
+            assert images(changed) == 1 and text_of(changed)["image"] is True
+            assert images(await d._observe(s, None)) == 0
+
+    asyncio.run(run())
+
+
+def test_a_region_comes_enlarged_with_the_elements_inside_it(tmp_path):
+    import base64
+    import io
+
+    from PIL import Image
+
+    lines = ['#1 button "Salvar" @30,20', '#2 field "Usuário" @200,100', '#3 button "Salvar como" @250,120']
+
+    async def run():
+        async with desktop(tmp_path) as d:
+            s = StubSession([solid((200, 200, 200))], elements=lines, target="xed")
+            seen = await d._observe(s, None, region=[180, 80, 100, 60])
+            info = text_of(seen)
+            assert info["region"] == [180, 80, 100, 60] and info["zoom"] == 3.0 and images(seen) == 1
+            assert info["elements"] == 2 and info["elements_in_all"] == 3 and "x = 180 + px / 3" in info["region_note"]
+            assert "Usuário" in seen[0].text and "#1 button" not in seen[0].text
+            assert Image.open(io.BytesIO(base64.b64decode(seen[1].data))).size == (300, 180)
+            # Words are found whatever their accents or case.
+            found = await d._observe(s, False, find="USUARIO")
+            assert text_of(found)["elements"] == 1 and "#2 field" in found[0].text
+            both = await d._observe(s, False, find="salvar como")
+            assert text_of(both)["elements"] == 1 and "#3" in both[0].text
+            with pytest.raises(ValueError, match="outside"):
+                await d._observe(s, None, region=[900, 900, 10, 10])
+        async with desktop(tmp_path) as d:
+            assert "region is" in text_of(await d.look(region=[1, 2]))["error"]
+            small = text_of(await d.look(region=[0, 0, 64, 48]))
+            assert small["region"] == [0, 0, 64, 48] and small["zoom"] == 3.0
+
+    asyncio.run(run())
+
+
+def test_what_changed_between_two_pictures():
+    from freefall.desktop import vision
+
+    a = solid((40, 40, 46))
+    button = solid((40, 40, 46), marks=[((200, 120, 260, 150), (80, 160, 240))])
+    assert vision.change(a, a) is None and vision.change(None, a) is None
+    got = vision.change(a, button)
+    x, y, w, h = got["box"]
+    assert x <= 204 and y <= 124 and x + w >= 256 and y + h >= 146 and 0 < got["share"] < 0.2
+    # The floating bar's place is left out of the comparison.
+    assert vision.change(a, button, ignore=[[0.6, 0.55, 0.25, 0.25]]) is None
+    assert vision.change(a, button, ignore=[[0.0, 0.0, 0.2, 0.2]]) is not None
+    assert vision.change(a, solid((40, 40, 46), size=(100, 80)))["share"] == 1.0
+
+
+def test_act_says_whether_the_screen_changed(tmp_path):
+    async def run():
+        # The test client's frames alternate between two colors, so the frame
+        # after may or may not match the one before.
+        async with desktop(tmp_path) as d:
+            await d.target(None, "drive")
+            out = text_of(await d.act(["click 10 10"]))
+            if out["screen"] == "changed":
+                assert len(out["changed_box"]) == 4 and "hint" not in out
+            else:
+                assert out["screen"] == "no change" and "look before repeating" in out["hint"]
+            # In Teste nothing was touched, so nothing is said about the screen.
+            await d.target(None, "dry-run")
+            assert "screen" not in text_of(await d.act(["click 10 10"]))
+
+    asyncio.run(run())
+
+
+def test_marks_need_the_full_screen_and_points_inside_it(tmp_path, monkeypatch):
+    from freefall.desktop import server as server_module
+
+    async def run():
+        async with desktop(tmp_path) as d:
+            shown = []
+
+            async def marks(marks, frame, seconds):
+                shown.append((marks, frame, seconds))
+                return None
+
+            d.bar.marks = marks
+            monkeypatch.setattr(server_module.sys, "platform", "linux")
+            assert "at least one mark" in (await d.point([]))["error"]
+            assert "at most" in (await d.point([dict(x=1, y=1)] * 13))["error"]
+            ok = await d.point([dict(x=64, y=48, text="  Clique   aqui "), dict(box=[10, 10, 40, 30])], seconds=99)
+            assert ok["shown"] == 2 and ok["seconds"] == 30.0
+            assert shown[0] == ([dict(x=64, y=48, text="Clique aqui"), dict(box=[10, 10, 40, 30])], [128, 96], 30.0)
+            assert "outside the picture" in (await d.point([dict(x=500, y=5)]))["error"]
+            assert "give x and y" in (await d.point([dict(text="sem lugar")]))["error"]
+            # In Teste too: pointing touches nothing.
+            assert (await d.status())["mode"] == "dry-run"
+            d._bind = lambda app: asyncio.sleep(0, result=app)
+            await d.target("FixtureApp", "dry-run")
+            assert "full screen" in (await d.point([dict(x=5, y=5)]))["error"]
+            monkeypatch.setattr(server_module.sys, "platform", "win32")
+            assert "not available" in (await d.point([dict(x=5, y=5)]))["error"]
+
+    asyncio.run(run())
+
+
+def test_the_full_screen_gets_faster_frames_than_an_app():
+    from freefall.desktop.supervisor import FULL_SCREEN_FRAME_MS, Scope, Supervisor
+
+    sup = Supervisor(None, ["client"], fake=True, log=lambda s: None)
+    sup.brain_url = "ws://127.0.0.1:1/v1/session"
+    full, app = sup.args(Scope(None, "dry-run")), sup.args(Scope("xed", "dry-run"))
+    assert full[full.index("--frame-ms") + 1] == str(FULL_SCREEN_FRAME_MS) and FULL_SCREEN_FRAME_MS < 400
+    assert app[app.index("--frame-ms") + 1] == "400"
+
+
 # --- the real Rust client, when built --------------------------------------
 
 
@@ -698,6 +878,7 @@ def test_the_stdio_stream_carries_only_json_rpc(tmp_path):
             "freefall_files",
             "freefall_read",
             "freefall_write",
+            "freefall_point",
         ]
     )
     assert tools["freefall_look"]["annotations"]["readOnlyHint"] is True

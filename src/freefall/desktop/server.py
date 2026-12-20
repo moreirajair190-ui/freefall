@@ -12,6 +12,8 @@ import asyncio
 import base64
 import json
 import os
+import re
+import sys
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -24,6 +26,7 @@ from ..server.dispatch import batch_reason
 from .apps_win import Apps
 from .files import Files
 from .instructions import instructions
+from . import vision
 from .overlay import Overlay, describe
 from .settings import MODE_NAMES, Settings
 from .supervisor import ClientFailed, Halted, Scope, Supervisor
@@ -31,11 +34,19 @@ from .supervisor import ClientFailed, Halted, Scope, Supervisor
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
 SETTLE_FRAMES = 2
+SETTLE_MORE_S = 0.8
+# After the bar is told to hide, a frame must have been taken this much
+# later to be sure it is not in it; and how long to wait for such a frame.
+CLOAK_MARGIN_S = 0.06
+CLOAK_WAIT_S = 1.2
+# Marks drawn on the screen for the user.
+MAX_MARKS = 12
+MARK_SECONDS = 8.0
 # A window that just opened draws and lists its elements a moment later: the
 # first look of an app waits this long for them (xed on Linux Mint showed a
 # black picture and no elements on the first look, 19/12/2026).
@@ -112,11 +123,34 @@ def explain(message: str, mode: str) -> str:
     return message
 
 
+def _plain(text: str) -> str:
+    """Lower case without accents, for finding a word in the element list."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", str(text).lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+_AT = re.compile(r"@(-?\d+),(-?\d+)\s*$")
+
+
+def element_point(line: str) -> tuple[int, int] | None:
+    """The @x,y an element line ends with."""
+    m = _AT.search(line)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
 def _wants_image(image: ImageChoice) -> bool | None:
     """True, False, or None for auto."""
     if isinstance(image, bool):
         return image
     return {"true": True, "false": False}.get(str(image).strip().lower())
+
+
+def acts(line: str) -> bool:
+    """Whether a command line is meant to change something (not a wait)."""
+    words = str(line).split()
+    return bool(words) and words[0].lower() not in ("wait", "hold", "release")
 
 
 def line_failed(result: str) -> bool:
@@ -146,6 +180,9 @@ class Desktop:
         self.scope = Scope()  # what look uses when no target was chosen
         # Apps that listed no elements even after the wait: not waited for again.
         self.no_elements: set[str] = set()
+        # The last picture sent to Claude, and for which scope: an unchanged
+        # screen is not sent twice.
+        self.last_picture: tuple[str, bytes] | None = None
 
     # --- shared ----------------------------------------------------------
 
@@ -173,13 +210,40 @@ class Desktop:
             (self.no_elements.discard if data["elements"] else self.no_elements.add)(app)
         return data
 
-    async def _observe(self, s, image: bool | None, note: dict | None = None, data: dict | None = None) -> list:
-        data = data or await s.call("look")
+    async def _fetch(self, s, image: bool | None) -> dict:
+        """The newest look. For a picture of the full screen the floating
+        bar first goes out of sight (Linux), so Claude never sees it over
+        the page, and comes back as soon as the frame is taken."""
+        hidden = False
+        try:
+            if image is not False and (self.sup.scope or self.scope).app is None:
+                hidden = await self.bar.cloak()
+                clock = getattr(s, "clock", None)
+                if hidden and clock is not None:
+                    since = clock.now() + CLOAK_MARGIN_S
+                    await s.ring.wait_for(lambda f: f.t > since, timeout=CLOAK_WAIT_S)
+            return await s.call("look")
+        finally:
+            await self.bar.uncloak()
+
+    async def _observe(
+        self,
+        s,
+        image: bool | None,
+        note: dict | None = None,
+        data: dict | None = None,
+        region: list | None = None,
+        find: str | None = None,
+    ) -> list:
+        data = data or await self._fetch(s, True if region else image)
         elements = data["elements"]
+        total = len(elements)
+        asked = image
         if image is None:
             # Elements are text and fast; a picture when there are none
             # (full screen, or an app without a readable tree).
             image = not elements
+        jpeg = data["jpeg"]
         info = dict(
             scope=self.sup.scope.describe() if self.sup.scope else self.scope.describe(),
             mode=data["mode"],
@@ -188,10 +252,33 @@ class Desktop:
             frame=data["seq"],
             size=[data["width"], data["height"]],
             image=bool(image),
-            elements=len(elements),
+            elements=total,
             truncated=data["truncated"],
         )
-        if data["target"] and not elements:
+        if region:
+            # A part of the picture, larger: small text, a crowded toolbar.
+            box = vision.clamp_region(region, data["width"], data["height"])
+            cut, zoom = await asyncio.to_thread(vision.cut, base64.b64decode(jpeg), box)
+            jpeg, image = base64.b64encode(cut).decode("ascii"), True
+            info.update(image=True, region=box, zoom=zoom)
+            info["region_note"] = (
+                "this picture is only the region, enlarged. To act on a point (px, py) of it, use the full "
+                f"picture's pixels: x = {box[0]} + px / {zoom:g}, y = {box[1]} + py / {zoom:g}."
+            )
+
+            def inside(line: str) -> bool:
+                at = element_point(line)
+                return at is not None and box[0] <= at[0] < box[0] + box[2] and box[1] <= at[1] < box[1] + box[3]
+
+            elements = [e for e in elements if inside(e)]
+        if find and find.strip():
+            words = _plain(find).split()
+            elements = [e for e in elements if all(w in _plain(e) for w in words)]
+            info["find"] = find
+        if region or (find and find.strip()):
+            info["elements"] = len(elements)
+            info["elements_in_all"] = total
+        if data["target"] and not total:
             if any(NO_ELEMENTS_MARK in e for e in self.sup.errors):
                 info["elements_note"] = (
                     "this app's buttons and fields cannot be listed here (the accessibility bus did not answer): "
@@ -204,6 +291,26 @@ class Desktop:
                     "window that is still opening will after one more look). Without them only the picture "
                     "is left: use coordinates and the keyboard, which need drive mode."
                 )
+        if image and not region:
+            # The same screen is not sent twice in a row unless asked for.
+            scope_key = f"{info['scope']} {data['width']}x{data['height']}"
+            raw = base64.b64decode(jpeg)
+            last = self.last_picture
+            same = (
+                asked is None
+                and last is not None
+                and last[0] == scope_key
+                and await asyncio.to_thread(vision.change, last[1], raw, self._ignored()) is None
+            )
+            if same:
+                image = False
+                info["image"] = "unchanged"
+                info["image_note"] = (
+                    "the screen shows the same as in the last picture you got, so none is sent again "
+                    "(image=true sends one anyway)."
+                )
+            else:
+                self.last_picture = (scope_key, raw)
         if note:
             info = {**note, **info}
         text = json.dumps(info, ensure_ascii=False)
@@ -211,8 +318,15 @@ class Desktop:
             text += '\nelements (#N role "name" @x,y in image pixels):\n' + "\n".join(elements)
         out: list = [TextContent(type="text", text=text)]
         if image:
-            out.append(ImageContent(type="image", data=data["jpeg"], mimeType="image/jpeg"))
+            out.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
         return out
+
+    def _ignored(self) -> list | None:
+        """Where the floating bar is on a full-screen picture: left out when
+        two pictures are compared (it shows in one and hides in the other)."""
+        if (self.sup.scope or self.scope).app is None and self.bar.box:
+            return [self.bar.box]
+        return None
 
     @staticmethod
     def _error(message: str, **extra) -> list:
@@ -238,12 +352,65 @@ class Desktop:
             client_log=list(self.sup.output)[-STATUS_LINES:] + [f"stderr: {e}" for e in list(self.sup.errors)[-5:]],
         )
 
-    async def look(self, image: ImageChoice = "auto") -> list:
+    async def look(self, image: ImageChoice = "auto", region: list | None = None, find: str | None = None) -> list:
         try:
             s = await self._session()
-            return await self._observe(s, _wants_image(image))
+            return await self._observe(s, _wants_image(image), region=region, find=find)
         except (Halted, ClientFailed, ValueError) as exc:
             return self._error(str(exc))
+
+    async def point(self, marks: list[dict], seconds: float = MARK_SECONDS) -> dict:
+        """Marks on the user's screen for a few seconds: Claude showing
+        where something is instead of clicking it. Nothing on the computer
+        is touched, so it works in every mode."""
+        self.sup.touch()
+        if not isinstance(marks, list) or not marks:
+            return dict(error="give at least one mark: {x, y, text} or {box: [x, y, width, height], text}")
+        if len(marks) > MAX_MARKS:
+            return dict(error=f"at most {MAX_MARKS} marks at a time")
+        if sys.platform != "linux":
+            return dict(error="marks on the screen are not available on this system yet")
+        try:
+            s = await self._session()
+        except (Halted, ClientFailed, ValueError) as exc:
+            return dict(error=str(exc))
+        if (self.sup.scope or self.scope).app is not None:
+            return dict(
+                error="marks are placed on the full screen: choose it first (freefall_target with no app), "
+                "look, and use that picture's pixels"
+            )
+        frame = s.ring.newest()
+        if frame is None:
+            return dict(error="no screen frame yet: look first")
+        clean: list[dict] = []
+        for i, m in enumerate(marks, 1):
+            if not isinstance(m, dict):
+                return dict(error=f"mark {i} is not an object")
+            text = " ".join(str(m.get("text") or "").split())[:80]
+            try:
+                if m.get("box") is not None:
+                    item: dict = dict(box=vision.clamp_region(m["box"], frame.width, frame.height))
+                else:
+                    x, y = float(m["x"]), float(m["y"])
+                    if not (0 <= x <= frame.width and 0 <= y <= frame.height):
+                        return dict(error=f"mark {i} is outside the picture ({frame.width}x{frame.height})")
+                    item = dict(x=round(x), y=round(y))
+            except (KeyError, TypeError, ValueError) as exc:
+                return dict(error=f"mark {i}: give x and y, or box as [x, y, width, height] ({exc})")
+            if text:
+                item["text"] = text
+            clean.append(item)
+        seconds = max(2.0, min(30.0, float(seconds or MARK_SECONDS)))
+        why = await self.bar.marks(clean, [frame.width, frame.height], seconds)
+        if why:
+            return dict(error=why)
+        await self.bar.show("idle", "Mostrando na tela")
+        return dict(
+            shown=len(clean),
+            seconds=seconds,
+            note="the user sees the marks now; they go away by themselves, and when you act. "
+            "A picture taken meanwhile shows them too.",
+        )
 
     async def list_apps(self, query: str | None = None) -> dict:
         self.sup.touch()
@@ -392,7 +559,9 @@ class Desktop:
         if errors:
             return self._error("nothing ran: fix these lines", lines=errors)
         more = f" (+{len(lines) - 1})" if len(lines) > 1 else ""
+        await self.bar.clear_marks()
         await self.bar.show("working", describe(lines[0]) + more, mode=s.mode, app=self.scope.app)
+        before = s.ring.newest()
         self.sup.busy += 1
         try:
             results = await s.call("act", lines=lines)
@@ -423,9 +592,7 @@ class Desktop:
             await self.bar.show("stopped", mode="dry-run")
             return self._error(str(Halted()), results=results, not_run=not_run)
         await self.bar.show("idle", "Algo não saiu como pedido" if failed else "Pronto")
-        after = s.ring.newest()
-        if after is not None:
-            await s.ring.wait_for(lambda f: f.seq >= after.seq + SETTLE_FRAMES, timeout=SETTLE_S)
+        await self._settle(s)
         wants = _wants_image(image)
         if wants is None and failed:
             wants = True  # something did not go as written: show the screen
@@ -436,12 +603,56 @@ class Desktop:
         if not_run:
             note["not_run"] = not_run
         try:
-            return await self._observe(s, wants, note)
+            data = await self._fetch(s, wants)
+            if s.mode != "dry-run" and before is not None:
+                # What the lines did to the screen, so a missed click shows
+                # without another look.
+                changed = await asyncio.to_thread(
+                    vision.change, before.jpeg, base64.b64decode(data["jpeg"]), self._ignored()
+                )
+                if changed is None:
+                    note["screen"] = "no change"
+                    if any(acts(line) for line in lines[: len(results)]):
+                        note["hint"] = (
+                            "nothing changed on the screen after these lines. They may have missed (wrong "
+                            "place, the window not in front, a page still loading): look before repeating them."
+                        )
+                else:
+                    note["screen"] = "changed"
+                    note["changed_box"] = changed["box"]
+            return await self._observe(s, wants, note, data=data)
         except ValueError as exc:
             return self._error(str(exc), **note)
 
+    async def _settle(self, s) -> None:
+        """Wait until the screen stops changing after an action: at least
+        SETTLE_FRAMES new frames, then a little longer while two frames in a
+        row still differ (a page loading, a menu opening). A screen that
+        never rests (a video playing) is not waited for beyond SETTLE_MORE_S."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + SETTLE_S
+        last = s.ring.newest()
+        if last is None:
+            return
+        first = last.seq
+        enough_at = None
+        while loop.time() < end:
+            seq = last.seq
+            if not await s.ring.wait_for(lambda f, seq=seq: f.seq > seq, timeout=max(0.05, end - loop.time())):
+                return
+            now = s.ring.newest()
+            still = now.jpeg == last.jpeg or (
+                await asyncio.to_thread(vision.change, last.jpeg, now.jpeg, self._ignored()) is None
+            )
+            last = now
+            if now.seq >= first + SETTLE_FRAMES:
+                enough_at = enough_at or loop.time()
+                if still or loop.time() - enough_at >= SETTLE_MORE_S:
+                    return
+
     async def stop(self) -> dict:
         self.sup.touch()
+        await self.bar.clear_marks()
         s = self.sup.session()
         stopped = False
         if s is not None:
@@ -694,10 +905,23 @@ def build(desktop: Desktop, start_brain, stop_brain) -> FastMCP:
         return await desktop.status()
 
     @m.tool(annotations=READ_ONLY)
-    async def freefall_look(image: ImageChoice = "auto"):
+    async def freefall_look(image: ImageChoice = "auto", region: list[int] | None = None, find: str | None = None):
         """Look at the current scope: the target app's elements as #N lines, and a JPEG.
-        image: "auto" (a picture only when there are no elements), true or false."""
-        return await desktop.look(image)
+        image: "auto" (a picture only when there are no elements, and not again while the
+        screen is unchanged), true or false.
+        region: [x, y, width, height] in the picture's pixels gives only that part, enlarged up
+        to 3x: use it to read small text or a crowded corner instead of guessing.
+        find: keep only the elements whose line has these words (accents and case ignored)."""
+        return await desktop.look(image, region, find)
+
+    @m.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def freefall_point(marks: list[dict], seconds: float = 8) -> dict:
+        """Show the user where something is, without touching it: marks drawn over the screen
+        for a few seconds. Each mark is {"x": .., "y": .., "text": ".."} (a ring around a point)
+        or {"box": [x, y, width, height], "text": ".."}, in the pixels of the full-screen picture;
+        text is optional and short ("Clique aqui"). Use it when the user wants to be guided or to
+        do the step themselves. Full screen scope only."""
+        return await desktop.point(marks, seconds)
 
     @m.tool(annotations=READ_ONLY)
     async def freefall_apps(query: str | None = None) -> dict:

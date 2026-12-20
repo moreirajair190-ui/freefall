@@ -15,6 +15,19 @@ Python.
            "text": "Digitando no Editor de texto"}
         Writes "stop" on stdout when the user presses the stop button. It
         never takes the keyboard focus, so it never gets in the way of typing.
+        {"cloak": true} makes it invisible at once, for a screenshot that
+        must not show it, and answers "cloaked yes X Y W H" (or "cloaked no
+        ..." when nothing was showing; the numbers say where the bar is, as
+        fractions of the main screen); {"cloak": false} brings it back.
+
+    freefall_overlay.py marks
+        Draws marks over the screen for a few seconds: a ring around a
+        point, a box, each with an optional short text. Clicks pass through.
+        Reads one JSON object on stdin:
+          {"frame": [1600, 900], "seconds": 8,
+           "marks": [{"x": 800, "y": 300, "text": "Clique aqui"},
+                     {"box": [100, 200, 300, 80], "text": "Este campo"}]}
+        Coordinates are in the pixels of a frame that shows the main screen.
 
     freefall_overlay.py ask TEXT
         A card with the question, Não (the default: Enter and Esc answer
@@ -449,6 +462,7 @@ class Bar:
         w.connect("leave-notify-event", self.on_leave)
         w.connect("configure-event", self.on_configure)
         self.shown = False
+        self.cloaked = False
         self.last_frame = None
         self.shape_key = None
         self.dragged = False
@@ -602,7 +616,32 @@ class Bar:
             self.update(msg)
         return True
 
+    def cloak(self, on: bool) -> None:
+        """Out of sight at once (and back): the window stays where it is and
+        keeps its state, only its opacity changes, so nothing animates."""
+        showing = self.shown and self.capsule.show_k > 0.02
+        if on:
+            self.cloaked = True
+            self.win.set_opacity(0.0)
+            # The X server must have it before the answer goes out.
+            Gdk.Display.get_default().sync()
+            # Where the window is, as fractions of the main screen: the
+            # server leaves that part out when it compares two screenshots.
+            display = Gdk.Display.get_default()
+            mon = (display.get_primary_monitor() or display.get_monitor(0)).get_geometry()
+            x, y = self.win.get_position()
+            where = "%.4f %.4f %.4f %.4f" % (
+                (x - mon.x) / mon.width, (y - mon.y) / mon.height, self.WIDTH / mon.width, self.HEIGHT / mon.height,
+            )  # fmt: skip
+            print(("cloaked yes " if showing else "cloaked no ") + where, flush=True)
+        elif self.cloaked:
+            self.cloaked = False
+            self.win.set_opacity(1.0)
+
     def update(self, msg: dict) -> None:
+        if "cloak" in msg:
+            self.cloak(bool(msg["cloak"]))
+            return
         state = msg.get("state", "working")
         c = self.capsule
         if state == "off":
@@ -748,8 +787,140 @@ class Ask:
         Gtk.main_quit()
 
 
+class Marks:
+    """Marks over the main screen for a few seconds: Claude pointing at
+    things for the user. One transparent window the size of the screen that
+    takes no click and no key; it fades in, each ring breathes, and it
+    fades out and ends by itself."""
+
+    MAX_MARKS = 12
+    MAX_SECONDS = 30.0
+    COLOR = (0.98, 0.52, 0.36)
+
+    def __init__(self, spec: dict):
+        frame = spec.get("frame") or [0, 0]
+        self.fw, self.fh = max(1.0, float(frame[0])), max(1.0, float(frame[1]))
+        self.seconds = max(1.0, min(self.MAX_SECONDS, float(spec.get("seconds") or 8)))
+        self.marks = [m for m in (spec.get("marks") or []) if isinstance(m, dict)][: self.MAX_MARKS]
+        display = Gdk.Display.get_default()
+        mon = display.get_primary_monitor() or display.get_monitor(0)
+        self.geo = mon.get_geometry()
+        self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        w = self.win
+        w.set_title(TITLE)
+        w.set_wmclass("freefall-overlay", "Freefall-overlay")
+        w.set_decorated(False)
+        w.set_keep_above(True)
+        w.set_accept_focus(False)
+        w.set_skip_taskbar_hint(True)
+        w.set_skip_pager_hint(True)
+        screen = w.get_screen()
+        visual = screen.get_rgba_visual()
+        self.composited = visual is not None and screen.is_composited()
+        if self.composited:
+            w.set_visual(visual)
+        w.set_app_paintable(True)
+        w.connect("draw", self.on_draw)
+        w.move(self.geo.x, self.geo.y)
+        w.resize(self.geo.width, self.geo.height)
+        w.show_all()
+        # No click and no pointer ever lands on it.
+        w.input_shape_combine_region(cairo.Region())
+        if not self.composited:
+            # Without a compositor only the marks' own rectangles exist.
+            region = cairo.Region()
+            for x, y, bw, bh in self.extents():
+                region.union(cairo.RectangleInt(int(x), int(y), int(bw), int(bh)))
+            w.shape_combine_region(region)
+        self.t0 = time.monotonic()
+        GLib.timeout_add(33, self.tick)
+
+    def to_screen(self, x: float, y: float) -> tuple[float, float]:
+        return x * self.geo.width / self.fw, y * self.geo.height / self.fh
+
+    def extents(self) -> list[tuple[float, float, float, float]]:
+        out = []
+        for m in self.marks:
+            if isinstance(m.get("box"), list) and len(m["box"]) == 4:
+                x, y = self.to_screen(m["box"][0], m["box"][1])
+                bw, bh = self.to_screen(m["box"][2], m["box"][3])
+                out.append((x - 6, y - 40, max(bw, 260) + 12, bh + 46))
+            elif "x" in m and "y" in m:
+                x, y = self.to_screen(float(m["x"]), float(m["y"]))
+                out.append((x - 40, y - 40, 360, 80))
+        return out
+
+    def tick(self) -> bool:
+        if time.monotonic() - self.t0 >= self.seconds:
+            Gtk.main_quit()
+            return False
+        self.win.queue_draw()
+        return True
+
+    def label(self, cr, text: str, x: float, y: float, alpha: float) -> None:
+        """A dark pill with the text, kept inside the screen."""
+        layout = PangoCairo.create_layout(cr)
+        font = Pango.FontDescription(Capsule.FONT)
+        font.set_absolute_size(14 * Pango.SCALE)
+        font.set_weight(Pango.Weight.SEMIBOLD)
+        layout.set_font_description(font)
+        layout.set_text(" ".join(str(text).split())[:80], -1)
+        tw, th = layout.get_pixel_size()
+        w, h = tw + 24, th + 12
+        x = max(6.0, min(x, self.geo.width - w - 6))
+        y = max(6.0, min(y, self.geo.height - h - 6))
+        rounded(cr, x, y, w, h, h / 2)
+        cr.set_source_rgba(0.085, 0.080, 0.075, 0.94 * alpha)
+        cr.fill_preserve()
+        cr.set_line_width(1.5)
+        cr.set_source_rgba(*self.COLOR, 0.9 * alpha)
+        cr.stroke()
+        cr.move_to(x + 12, y + 6)
+        cr.set_source_rgba(0.965, 0.945, 0.918, alpha)
+        PangoCairo.show_layout(cr, layout)
+
+    def on_draw(self, _w, cr) -> bool:
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        t = time.monotonic() - self.t0
+        alpha = max(0.0, min(1.0, t / 0.25, (self.seconds - t) / 0.4))
+        pulse = 0.5 + 0.5 * math.sin(t * 4.0)
+        for m in self.marks:
+            text = m.get("text")
+            if isinstance(m.get("box"), list) and len(m["box"]) == 4:
+                x, y = self.to_screen(m["box"][0], m["box"][1])
+                bw, bh = self.to_screen(m["box"][2], m["box"][3])
+                grow = 3 + 2 * pulse
+                cr.new_path()
+                rounded(cr, x - grow, y - grow, bw + 2 * grow, bh + 2 * grow, 8)
+                cr.set_source_rgba(*self.COLOR, 0.10 * alpha)
+                cr.fill_preserve()
+                cr.set_line_width(3)
+                cr.set_source_rgba(*self.COLOR, 0.95 * alpha)
+                cr.stroke()
+                if text:
+                    self.label(cr, text, x, y - 38 if y > 46 else y + bh + 10, alpha)
+            elif "x" in m and "y" in m:
+                x, y = self.to_screen(float(m["x"]), float(m["y"]))
+                for radius, strength in ((22 + 10 * pulse, 0.35), (16, 0.95)):
+                    cr.new_path()  # no line from whatever was drawn before
+                    cr.arc(x, y, radius, 0, 2 * math.pi)
+                    cr.set_line_width(3)
+                    cr.set_source_rgba(*self.COLOR, strength * alpha)
+                    cr.stroke()
+                cr.new_path()
+                cr.arc(x, y, 3.5, 0, 2 * math.pi)
+                cr.set_source_rgba(*self.COLOR, alpha)
+                cr.fill()
+                if text:
+                    self.label(cr, text, x + 30, y - 14, alpha)
+        return True
+
+
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in ("bar", "ask", "demo"):
+    if not argv or argv[0] not in ("bar", "ask", "demo", "marks"):
         print(__doc__, file=sys.stderr)
         return 2
     if Gdk.Display.get_default() is None:
@@ -762,6 +933,16 @@ def main(argv: list[str]) -> int:
         ask = Ask(question_text(argv[1])[:600])
         Gtk.main()
         return ask.answer
+    if argv[0] == "marks":
+        try:
+            spec = json.loads(sys.stdin.read())
+        except ValueError:
+            return 2
+        if not isinstance(spec, dict) or not spec.get("marks"):
+            return 2
+        Marks(spec)
+        Gtk.main()
+        return 0
     Bar(demo=argv[0] == "demo")
     Gtk.main()
     return 0

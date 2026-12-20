@@ -25,6 +25,8 @@ from typing import Awaitable, Callable
 
 PYTHON_ENV = "FREEFALL_OVERLAY_PYTHON"
 SCRIPT_ENV = "FREEFALL_OVERLAY_SCRIPT"
+# How long the bar may take to say it is hidden.
+CLOAK_ANSWER_S = 0.5
 SCRIPT_NAME = "freefall_overlay.py"
 WINDOWS_SCRIPT_NAME = "freefall_overlay_win.py"
 PROBE = (
@@ -121,6 +123,12 @@ class Overlay:
         self.failed = False
         self.mode = "dry-run"
         self.app: str | None = None
+        # Hiding for a screenshot (Linux; on Windows the window is already
+        # left out of captures by the system).
+        self.cloaked = False
+        self._cloak_answer: asyncio.Future | None = None
+        self.box: list[float] | None = None  # where the bar is, fractions of the main screen
+        self.marks_proc: asyncio.subprocess.Process | None = None
 
     @property
     def available(self) -> bool:
@@ -155,6 +163,15 @@ class Overlay:
             line = await proc.stdout.readline()
             if not line:
                 return
+            words = line.decode("utf-8", "replace").split()
+            if words[:1] == ["cloaked"] and len(words) >= 2:
+                try:
+                    self.box = [float(v) for v in words[2:6]] if len(words) >= 6 else self.box
+                except ValueError:
+                    pass
+                if self._cloak_answer is not None and not self._cloak_answer.done():
+                    self._cloak_answer.set_result(words[1] == "yes")
+                continue
             if line.strip() == b"stop" and self.on_stop is not None:
                 self.log("bar: the user pressed Parar")
                 try:
@@ -176,7 +193,72 @@ class Overlay:
         except (BrokenPipeError, ConnectionResetError, AttributeError):
             self.proc = None
 
+    async def _send(self, msg: dict) -> bool:
+        try:
+            self.proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode())
+            await self.proc.stdin.drain()
+            return True
+        except (BrokenPipeError, ConnectionResetError, AttributeError):
+            self.proc = None
+            return False
+
+    async def cloak(self) -> bool:
+        """Make the bar invisible for a screenshot. True when a showing bar
+        was hidden: the caller then waits for a frame taken after this."""
+        if sys.platform != "linux" or self.proc is None or self.proc.returncode is not None:
+            return False
+        self._cloak_answer = asyncio.get_running_loop().create_future()
+        if not await self._send(dict(cloak=True)):
+            return False
+        self.cloaked = True
+        try:
+            async with asyncio.timeout(CLOAK_ANSWER_S):
+                return bool(await self._cloak_answer)
+        except TimeoutError:
+            return False
+
+    async def uncloak(self) -> None:
+        if self.cloaked:
+            self.cloaked = False
+            if self.proc is not None and self.proc.returncode is None:
+                await self._send(dict(cloak=False))
+
+    async def marks(self, marks: list[dict], frame: list[int], seconds: float) -> str | None:
+        """Draw marks over the main screen for `seconds`. None when they are
+        showing, else why not."""
+        python = self.python or os.environ.get(PYTHON_ENV)
+        script = self.script or os.environ.get(SCRIPT_ENV)
+        if sys.platform != "linux" or not python or not script:
+            return "marks on the screen need the Linux desktop's GTK, which was not found here"
+        await self.clear_marks()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                python,
+                "-I",
+                script,
+                "marks",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            proc.stdin.write(json.dumps(dict(frame=frame, seconds=seconds, marks=marks), ensure_ascii=False).encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except OSError as exc:
+            return f"the marks could not be shown: {exc}"
+        self.marks_proc = proc
+        return None
+
+    async def clear_marks(self) -> None:
+        proc, self.marks_proc = self.marks_proc, None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+
     async def close(self) -> None:
+        await self.clear_marks()
         proc, self.proc = self.proc, None
         if proc is None or proc.returncode is not None:
             return

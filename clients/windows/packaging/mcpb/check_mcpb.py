@@ -29,6 +29,7 @@ EXPECTED = {
     "freefall_files",
     "freefall_read",
     "freefall_write",
+    "freefall_point",
 }
 
 

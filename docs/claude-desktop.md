@@ -51,6 +51,7 @@ Dry-run is always allowed and is the default.
 | `freefall_open` | a web link in the default browser, or a file or folder of the home folder in its app |
 | `freefall_files` | the newest files of a folder of the home folder |
 | `freefall_read` | the text of a PDF or document, or an image, into the conversation |
+| `freefall_point` | marks on the user's screen for a few seconds (Linux); touches nothing |
 | `freefall_write` | a new text file (.txt, .md, .csv, .tsv, .json) in the home folder; never replaces a file |
 
 On Linux, Claude Desktop starts extensions without the session's environment
@@ -62,6 +63,30 @@ bus at `/run/user/UID/bus`, the `AT_SPI_BUS` property of the X root window).
 Without that bus an app can still be targeted on X11 in dry-run and drive
 (picture only, `elements_note` in the look); only background is refused.
 `freefall-linux --doctor` prints what the session offers as JSON.
+
+## Seeing faster and checking what an action did
+
+- `freefall_look(region=[x, y, w, h])` returns that part of the picture
+  enlarged (up to 3x) with the elements inside it; `find="words"` keeps the
+  element lines that have those words. `desktop/vision.py` does the picture
+  work.
+- A picture of a screen that has not changed since the last one sent is not
+  sent again in `image: "auto"` (a blinking text cursor counts as unchanged).
+- `freefall_act` compares the frame before the lines with the one after:
+  `screen: "changed"` with `changed_box`, or `"no change"` with a hint that
+  the lines probably missed. After the lines it waits until two frames in a
+  row are equal, 0.8 s beyond the first two frames at most (a playing video
+  never rests).
+- The full screen is captured every 250 ms (an app every 400 ms: its element
+  tree is read with each frame).
+- On Linux the capsule hides for the instant a full-screen picture is taken
+  (`{"cloak": true}` to the bar, then the first frame taken after its
+  answer), so Claude's pictures never show it. On Windows the system leaves
+  the capsule's window out of captures.
+- `freefall_point` draws rings and boxes with a short text over the main
+  screen for a few seconds (`freefall_overlay.py marks`, Linux): Claude
+  showing where something is without touching it. Full screen scope, main
+  monitor.
 
 ## The floating capsule
 

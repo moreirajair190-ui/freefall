@@ -61,6 +61,7 @@
     { "name": "freefall_open", "description": "Abre um link no navegador, ou um arquivo ou pasta no app padrão." },
     { "name": "freefall_files", "description": "Arquivos mais recentes de uma pasta (Downloads, Documentos...)." },
     { "name": "freefall_read", "description": "Traz para a conversa o texto de um PDF ou documento, ou uma imagem." },
+    { "name": "freefall_point", "description": "Mostra na sua tela onde clicar ou olhar, com um anel ou uma caixa, sem tocar em nada (no Linux)." },
     { "name": "freefall_write", "description": "Salva um texto como arquivo novo na sua pasta pessoal, sem substituir nada." }
   ],
   "compatibility": { "platforms": ["@PLATFORM@"], "runtimes": { "node": ">=18.0.0" } }

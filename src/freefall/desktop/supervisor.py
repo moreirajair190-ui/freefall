@@ -77,6 +77,9 @@ async def ask_with_client_dialog(client: list[str], question: str) -> bool:
         return False
 
 
+FULL_SCREEN_FRAME_MS = 250
+
+
 class Supervisor:
     def __init__(
         self,
@@ -142,7 +145,10 @@ class Supervisor:
         if self.brain_url is None:
             raise ClientFailed("the brain is not listening yet")
         argv = [*self.client, "--stay", "--brain", self.brain_url, "--mode", scope.mode]
-        argv += ["--frame-ms", str(self.frame_ms)]
+        # The full screen has no element tree to read with each frame, so
+        # its frames can come faster: a look and the check after an action
+        # then wait less.
+        argv += ["--frame-ms", str(self.frame_ms if scope.app else min(self.frame_ms, FULL_SCREEN_FRAME_MS))]
         if scope.app:
             argv += ["--private", scope.app]
         if self.fake:
