@@ -47,11 +47,11 @@ Dry-run is always allowed and is the default.
 | `freefall_target` | choose app or full screen and the mode; opens an installed app by its AppID |
 | `freefall_act` | validate every line first (the brain's parser), then run them through the safety gate |
 | `freefall_stop` | cancel, let go of everything, back to dry-run |
-| `freefall_selftest` | a frame comes back; on Linux the session (display server, window list, accessibility bus) with `advice`; the packaged test app is read and typed into |
+| `freefall_selftest` | a frame comes back; on Linux the session (display server, window list, accessibility bus) and on macOS the permissions, with `advice`; the packaged test app is read and typed into |
 | `freefall_open` | a web link in the default browser, or a file or folder of the home folder in its app |
 | `freefall_files` | the newest files of a folder of the home folder |
 | `freefall_read` | the text of a PDF or document, or an image, into the conversation |
-| `freefall_point` | marks on the user's screen for a few seconds (Linux); touches nothing |
+| `freefall_point` | marks on the user's screen for a few seconds (Linux and macOS); touches nothing |
 | `freefall_write` | a new text file (.txt, .md, .csv, .tsv, .json) in the home folder; never replaces a file |
 
 On Linux, Claude Desktop starts extensions without the session's environment
@@ -142,3 +142,23 @@ with `--fake` when it is built.
 Phase 3 (client): the confirmation dialog (`--confirm ask`), `--drive-consent`,
 `--list-windows`, `--dialog`, the test app in the package. Phase 4: the full
 `.mcpb` with the three switches, installed and checked on a real PC.
+
+## macOS
+
+`clients/mac/packaging/build-mcpb.sh` builds one package for macOS 14 or
+newer, Apple Silicon and Intel, on a Mac (CI job `mcpb (macos)`).
+
+- The client is `freefall-client` (`app/`, Swift) as `runtime/bin/freefall-mac`:
+  `Desktop.swift` gives it the command line of the Windows and Linux clients
+  (`--stay`, `--list-windows`, `--dialog`, `--doctor`) and `Capsule.swift`
+  draws the floating capsule and the marks. Both are left out of the captures
+  (`Companions` in `OwnWindows.swift`).
+- Two standalone Pythons are packed, one per processor; `server/index.js`
+  picks by `process.arch`.
+- The user must allow Accessibility and Screen Recording for Claude in
+  Privacy & Security, then quit Claude and open it again. Without them only
+  the file and link tools work. Input is refused when Esc twice cannot be
+  heard.
+- Programs are signed ad hoc, with no Apple developer signature or
+  notarization: after an update macOS may ask for the permissions again.
+- Logs: `~/Library/Logs/FreefallClaude`.
