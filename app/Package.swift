@@ -45,6 +45,7 @@ let package = Package(
         .executable(name: "FreefallApp", targets: ["FreefallApp"]),
         .executable(name: "freefall-client", targets: ["freefall-client"]),
         .executable(name: "FixtureApp", targets: ["FixtureApp"]),
+        .executable(name: "freefall-fixture", targets: ["freefall-fixture"]),
     ],
     targets: [
         // Pure Foundation: protocol, parser, mapping, event planning, kill switch.
@@ -74,6 +75,8 @@ let package = Package(
         ),
         .executableTarget(name: "freefall-client", dependencies: ["FreefallCore", "FreefallClient"], swiftSettings: v5),
         .executableTarget(name: "FixtureApp", swiftSettings: v5),
+        // The self-test's window for the Claude Desktop extension.
+        .executableTarget(name: "freefall-fixture", swiftSettings: v5),
         .testTarget(name: "FreefallAppTests", dependencies: ["FreefallApp"], swiftSettings: testSwift, linkerSettings: testLink),
         .testTarget(name: "FreefallCoreTests", dependencies: ["FreefallCore"], swiftSettings: testSwift, linkerSettings: testLink),
         .testTarget(

@@ -1,5 +1,5 @@
-# Freefall for Claude: build the Claude Desktop extension (.mcpb) for Windows
-# and Linux.
+# Freefall for Claude: build the Claude Desktop extension (.mcpb) for Windows,
+# Linux and macOS.
 # Runs on the claude-desktop branch and by hand. Builds a file and uploads it
 # as a workflow artifact; publishes nothing.
 name: Desktop extension
@@ -51,7 +51,7 @@ jobs:
           cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows
       - name: Desktop tests
         shell: bash
-        run: python -m pytest -p no:cacheprovider -q tests/test_desktop_session.py tests/test_desktop_apps.py tests/test_desktop_supervisor.py tests/test_desktop_server.py tests/test_desktop_linux.py tests/test_desktop_overlay.py
+        run: python -m pytest -p no:cacheprovider -q tests/test_desktop_session.py tests/test_desktop_apps.py tests/test_desktop_supervisor.py tests/test_desktop_server.py tests/test_desktop_linux.py tests/test_desktop_mac.py tests/test_desktop_overlay.py
       # The Windows client against a real desktop session on the runner (UI
       # Automation, capture, input into the test app). Informational: its
       # result is noted in the plan, pass or fail; Phase 4 is the real check.
@@ -91,7 +91,7 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the extension
         shell: pwsh
-        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 0.9.0
+        run: clients/windows/packaging/build-mcpb.ps1 -HostPython python -Version 1.0.0
       # The capsule on a real Windows desktop, with the Python that ships:
       # a layered window, 1.5 s of frames, every one accepted by Windows.
       - name: The floating capsule draws (bundled Python)
@@ -165,7 +165,7 @@ jobs:
         run: |
           xvfb-run -a sh -c 'timeout 60 /usr/bin/python3 -I clients/linux/packaging/overlay/freefall_overlay.py demo'
       - name: Build the extension
-        run: clients/linux/packaging/build-mcpb.sh 0.9.0
+        run: clients/linux/packaging/build-mcpb.sh 1.0.0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: freefall-claude-mcpb-linux
@@ -173,3 +173,43 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  mcpb-mac:
+    name: mcpb (macos)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+      - name: Build the extension
+        run: clients/mac/packaging/build-mcpb.sh 1.0.0
+      - name: The capsule, the marks and the question draw
+        run: |
+          EXT=$(cat .scratch/mcpb-mac/unpacked.txt)
+          "$EXT/runtime/bin/freefall-mac" --doctor
+          "$EXT/runtime/bin/freefall-mac" selfcheck .scratch/mcpb-mac/pictures
+      # Real apps on the runner's screen. Informational: whether the runner
+      # gives the permissions is not ours to decide.
+      - name: End to end (informational)
+        continue-on-error: true
+        run: |
+          EXT=$(cat .scratch/mcpb-mac/unpacked.txt)
+          "$EXT/runtime/brain/python-arm64/bin/python3" -I -B clients/mac/packaging/e2e_mcpb.py "$EXT" .scratch/mcpb-mac/pictures
+      - name: The server's log
+        if: always()
+        run: tail -n 200 ~/Library/Logs/FreefallClaude/*.log || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: freefall-claude-mcpb-mac
+          path: |
+            .scratch/mcpb-mac/freefall-claude-mac-*.mcpb
+            .scratch/mcpb-mac/pictures/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Client tests (Swift)
+        if: always()
+        run: app/scripts/test.sh

@@ -34,7 +34,7 @@ from .supervisor import ClientFailed, Halted, Scope, Supervisor
 Mode = Literal["dry-run", "background", "drive"]
 ImageChoice = Literal["auto", "true", "false"] | bool
 
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 # After an act: wait for the second frame after it (the first can predate
 # the app's repaint, as seen in Notepad on Windows), at most this long.
 SETTLE_S = 2.0
@@ -99,9 +99,32 @@ def app_or_none(app: str | None) -> str | None:
     return None if name.casefold() in FULL_SCREEN_WORDS else name
 
 
+# macOS gives these to the program that started the client: Claude, or
+# freefall-mac by its own name, depending on the versions.
+MAC_PERMISSIONS = (
+    "What to do on this Mac: ask the user to open Ajustes do Sistema (System Settings) > Privacidade e Segurança "
+    "(Privacy & Security) and turn on Claude (or freefall-mac, if that is the name in the list) in both Acessibilidade "
+    "(Accessibility) and Gravação de Tela e Áudio do Sistema (Screen & System Audio Recording), then close Claude "
+    "completely with cmd+Q and open it again. If it is already on after an update, turn it off and on again. Only the "
+    "user can do this; the direct tools (freefall_files, freefall_read, freefall_write, freefall_open) work without it."
+)
+
+
 def explain(message: str, mode: str) -> str:
     """A client failure with what to do about it, for Claude to act on."""
     low = message.lower()
+    if (
+        "macos permission" in low
+        or "input monitoring" in low
+        or "allow accessibility" in low
+        or "accessibility is off" in low
+    ):
+        return f"{message}. {MAC_PERMISSIONS}"
+    if sys.platform == "darwin" and ("frame held" in low or "did not send a screen" in low):
+        return (
+            f"{message}. What to do: if a password field or a web page being loaded is in front, ask the user to click "
+            f"somewhere else and try again; otherwise run freefall_selftest. {MAC_PERMISSIONS}"
+        )
     if "at-spi" in low or "accessibility" in low:
         return (
             f"{message}. What to do: run freefall_selftest for the full diagnosis; meanwhile "
@@ -368,7 +391,7 @@ class Desktop:
             return dict(error="give at least one mark: {x, y, text} or {box: [x, y, width, height], text}")
         if len(marks) > MAX_MARKS:
             return dict(error=f"at most {MAX_MARKS} marks at a time")
-        if sys.platform != "linux":
+        if sys.platform not in ("linux", "darwin"):
             return dict(error="marks on the screen are not available on this system yet")
         try:
             s = await self._session()
@@ -409,14 +432,14 @@ class Desktop:
             shown=len(clean),
             seconds=seconds,
             note="the user sees the marks now; they go away by themselves, and when you act. "
-            "A picture taken meanwhile shows them too.",
+            + ("" if sys.platform == "darwin" else "A picture taken meanwhile shows them too."),
         )
 
     async def list_apps(self, query: str | None = None) -> dict:
         self.sup.touch()
         out: dict = {}
         if not self.apps.supported:
-            out["note"] = "app lists come from Windows or Linux; this computer runs neither"
+            out["note"] = "app lists are not available on this system"
         try:
             out["windows"] = self.apps.windows()
         except Exception as exc:  # a helper that failed must not break the tool
@@ -456,7 +479,14 @@ class Desktop:
             visible = [x for x in wins if not x["minimized"]]
             return next((x for x in visible if pred(x)), None) or next((x for x in wins if pred(x)), None)
 
-        before = self.apps.windows()
+        # On a Mac, opening an app that runs brings its minimized or hidden
+        # windows back, so those count as no window.
+        mac = self.apps.platform == "darwin"
+
+        def windows():
+            return [x for x in self.apps.windows() if not (mac and x["minimized"])]
+
+        before = windows()
         w = first(before, lambda x: named([x]) is not None)
         found = None
         if w is None:
@@ -487,7 +517,7 @@ class Desktop:
             await asyncio.sleep(0.5)
             # Never a window that runs as administrator: an installer or an
             # updater the opened app started (Google's, for Chrome) is not it.
-            wins = [x for x in self.apps.windows() if not x["elevated"]]
+            wins = [x for x in windows() if not x["elevated"]]
             new = [x for x in wins if x["pid"] not in known]
             hit = (
                 next((x for x in new if self.apps.fits(chosen, x)), None)
@@ -754,9 +784,10 @@ class Desktop:
 
     async def selftest(self) -> dict:
         """1. The full screen: the client starts and a frame comes back.
-        2. The session (Linux): the display server, the window list and the
-        accessibility bus that background mode needs, with what to do when
-        one is missing.
+        2. The session: the display server, the window list and the
+        accessibility bus that background mode needs (Linux), or the
+        permissions the user gave (macOS), with what to do when one is
+        missing.
         3. The test app packaged with the extension: its elements are read,
         its password field is not listed, and, when the user's "Permitir
         ações reais" switch is on, text typed by element reaches it in
@@ -790,6 +821,11 @@ class Desktop:
             accessible = bool(a11y.get("ok"))
             if "error" in session:
                 failed = True
+            elif self.apps.platform == "darwin":
+                if not all((session.get(k) or {}).get("ok") for k in ("screen_recording", "accessibility", "input")):
+                    failed = True
+                    if not any(MAC_PERMISSIONS in a for a in advice):
+                        advice.append(MAC_PERMISSIONS)
             elif not accessible:
                 failed = True
                 advice.append(
@@ -807,13 +843,15 @@ class Desktop:
         if fixture is None:
             report["test_app"] = "not packaged here: skipped"
         elif not accessible:
-            report["test_app"] = "skipped: it needs the accessibility bus"
+            report["test_app"] = "skipped: it needs accessibility"
         elif not failed:
             report["test_app"] = result = await self._selftest_fixture(fixture)
             failed = result.get("ok") is False
             if failed and not result.get("elements"):
                 advice.append(
-                    "The test app opened but none of its buttons or fields could be read. Ask the user to turn "
+                    MAC_PERMISSIONS
+                    if self.apps.platform == "darwin"
+                    else "The test app opened but none of its buttons or fields could be read. Ask the user to turn "
                     "on accessibility support in the desktop's settings (or to run `gsettings set "
                     "org.gnome.desktop.interface toolkit-accessibility true`) and to log in again."
                 )

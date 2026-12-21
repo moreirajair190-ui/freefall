@@ -30,6 +30,10 @@ public struct SessionConfig {
     public var captureEnabled = true
     /// Without an overlay (freefall-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
+    /// Without an overlay: who answers a confirmation (freefall-client
+    /// --stay asks the user in its own dialog). Called on the main queue;
+    /// answer once. nil: `autoConfirm` decides.
+    public var askConfirm: ((ConfirmRequest, @escaping (Bool) -> Void) -> Void)?
     public var staleMs: Double = 1500
     /// The companion flies to each pointer or element action. It flies
     /// alongside the action: the action never waits for it to land.
@@ -110,6 +114,8 @@ public struct SessionEvents {
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
     public var guide: (GuideMark) -> Void = { _ in }
+    /// The user pressed Esc twice: everything stopped.
+    public var killed: () -> Void = {}
     public init() {}
 }
 
@@ -1020,6 +1026,12 @@ public final class ClientSession {
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
+        } else if let ask = config.askConfirm {
+            ask(r) { [weak self] ok in
+                guard let self else { return }
+                self.events.log("confirmation \(ok ? "approved" : "denied") by the user")
+                self.send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
+            }
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
@@ -1353,6 +1365,7 @@ public final class ClientSession {
             halt(nack: .escape)
             stopped = true
             overlay?.model.set(state: .paused, text: "Stopped")
+            events.killed()
         }
     }
 

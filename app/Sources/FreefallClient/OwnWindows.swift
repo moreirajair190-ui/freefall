@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Freefall's own windows as the drive-mode click check sees them. AppKit
@@ -51,5 +52,23 @@ public enum OwnWindows {
         lock.lock()
         defer { lock.unlock() }
         return (drawWindows, drawVisible)
+    }
+}
+
+/// Other processes running this same program: freefall-client's floating
+/// bar, marks and confirmation dialog run apart from its session, and their
+/// windows are Freefall's own too, so frames leave them out.
+public enum Companions {
+    static func path(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+        return n > 0 ? String(cString: buf) : nil
+    }
+
+    static let own = path(getpid())
+
+    public static func contains(_ pid: pid_t) -> Bool {
+        guard let own, pid != getpid() else { return false }
+        return path(pid) == own
     }
 }

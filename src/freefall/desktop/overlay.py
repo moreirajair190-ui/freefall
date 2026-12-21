@@ -6,7 +6,8 @@ brain's Python has no GTK. The same program draws the confirmation card:
 the client finds it through FREEFALL_OVERLAY_PYTHON and
 FREEFALL_OVERLAY_SCRIPT. On Windows the bar is drawn with Pillow in a
 layered window (clients/windows/packaging/overlay) and runs on the
-extension's own Python.
+extension's own Python. On macOS it is part of the Mac client itself
+(app/Sources/freefall-client/Capsule.swift): `freefall-mac bar`.
 
 This module finds the program, starts it, feeds it one JSON line per update
 and hears "stop" when the user presses the stop button. Where the bar
@@ -29,6 +30,8 @@ SCRIPT_ENV = "FREEFALL_OVERLAY_SCRIPT"
 CLOAK_ANSWER_S = 0.5
 SCRIPT_NAME = "freefall_overlay.py"
 WINDOWS_SCRIPT_NAME = "freefall_overlay_win.py"
+# In place of a script: the program draws the bar by itself (macOS).
+NATIVE = "native"
 PROBE = (
     "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('PangoCairo', '1.0'); "
     "gi.require_foreign('cairo'); import cairo; from gi.repository import Gtk, PangoCairo"
@@ -130,6 +133,10 @@ class Overlay:
         self.box: list[float] | None = None  # where the bar is, fractions of the main screen
         self.marks_proc: asyncio.subprocess.Process | None = None
 
+    @staticmethod
+    def _argv(program: str, script: str, what: str) -> list[str]:
+        return [program, what] if script == NATIVE else [program, "-I", script, what]
+
     @property
     def available(self) -> bool:
         return bool(self.python and self.script) and not self.failed
@@ -141,10 +148,7 @@ class Overlay:
             return True
         try:
             self.proc = await asyncio.create_subprocess_exec(
-                self.python,
-                "-I",
-                self.script,
-                "bar",
+                *self._argv(self.python, self.script, "bar"),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -228,15 +232,12 @@ class Overlay:
         showing, else why not."""
         python = self.python or os.environ.get(PYTHON_ENV)
         script = self.script or os.environ.get(SCRIPT_ENV)
-        if sys.platform != "linux" or not python or not script:
-            return "marks on the screen need the Linux desktop's GTK, which was not found here"
+        if sys.platform not in ("linux", "darwin") or not python or not script:
+            return "marks on the screen cannot be drawn here (on Linux they need the desktop's GTK)"
         await self.clear_marks()
         try:
             proc = await asyncio.create_subprocess_exec(
-                python,
-                "-I",
-                script,
-                "marks",
+                *self._argv(python, script, "marks"),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -284,6 +285,13 @@ def setup(client: str, enabled: bool, log: Callable[[str], None]) -> tuple[str |
             return None, None
         log(f"bar: {'on' if enabled else 'off by the user'} ({sys.executable})")
         return (sys.executable, script) if enabled else (None, None)
+    if sys.platform == "darwin":
+        if not os.path.isfile(client):
+            return None, None
+        # The marks use it whether or not the bar shows.
+        os.environ[PYTHON_ENV], os.environ[SCRIPT_ENV] = client, NATIVE
+        log(f"bar: {'on' if enabled else 'off by the user'} (native)")
+        return (client, NATIVE) if enabled else (None, None)
     if sys.platform != "linux":
         return None, None
     script = overlay_script(client)

@@ -37,6 +37,8 @@ RUNS_CODE = {
     ".desktop", ".sh", ".bash", ".zsh", ".run", ".appimage", ".bin", ".exe", ".msi", ".bat", ".cmd",
     ".ps1", ".vbs", ".vbe", ".wsf", ".scr", ".com", ".lnk", ".jar", ".deb", ".rpm", ".py", ".pl",
     ".rb", ".reg", ".hta", ".cpl", ".msix", ".appx", ".flatpakref", ".snap", ".service",
+    ".app", ".command", ".tool", ".pkg", ".mpkg", ".dmg", ".workflow", ".action", ".scpt", ".scptd", ".applescript",
+    ".terminal", ".prefpane", ".mobileconfig", ".webloc", ".inetloc", ".fileloc",
 }  # fmt: skip
 TEXT = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".log", ".ini", ".yaml", ".yml",
@@ -77,7 +79,7 @@ FOLDER_FALLBACK = {
     "documents": ["Documents", "Documentos"],
     "pictures": ["Pictures", "Imagens"],
     "music": ["Music", "Música"],
-    "videos": ["Videos", "Vídeos"],
+    "videos": ["Videos", "Vídeos", "Movies"],
 }
 
 
@@ -101,10 +103,12 @@ class Files:
     platform: str = sys.platform
     launcher: Callable[[list[str]], None] | None = None
     which: Callable[[str], str | None] = shutil.which
+    # The Mac client, which reads PDFs with the system's own PDFKit.
+    pdf_client: str | None = None
 
     @classmethod
-    def for_user(cls) -> Files:
-        return cls(Path.home())
+    def for_user(cls, client: str | None = None) -> Files:
+        return cls(Path.home(), pdf_client=client if sys.platform == "darwin" else None)
 
     # --- where ------------------------------------------------------------
 
@@ -159,6 +163,11 @@ class Files:
             raise ValueError("hidden folders and files (names starting with a dot) are not reachable")
         if self.platform == "win32" and rel.parts and rel.parts[0].casefold() == "appdata":
             raise ValueError("program data (AppData) is not reachable")
+        # iCloud Drive's files are the user's own; the rest of ~/Library is
+        # program data (mail, messages, keychains, browser profiles).
+        if self.platform == "darwin" and rel.parts and rel.parts[0].casefold() == "library":
+            if tuple(p.casefold() for p in rel.parts[1:3]) != ("mobile documents", "com~apple~clouddocs"):
+                raise ValueError("program data (~/Library) is not reachable")
         return real
 
     # --- list -------------------------------------------------------------
@@ -167,6 +176,10 @@ class Files:
         base = self.folder(folder)
         if not base.is_dir():
             raise ValueError(f"{base} is not a folder")
+        try:
+            os.listdir(base)
+        except PermissionError:
+            raise ValueError(self._denied(base)) from None
         q = (query or "").casefold()
         found = []
         walked = 0
@@ -205,6 +218,16 @@ class Files:
             more=max(0, len(found) - limit),
         )
 
+    def _denied(self, p: Path) -> str:
+        """macOS asks the user before a program reads Downloads, Desktop or
+        Documents; a No there looks like a permission error here."""
+        if self.platform == "darwin":
+            return (
+                f"macOS did not let Claude read {p}. What to do: ask the user to turn that folder on for Claude in "
+                "Ajustes do Sistema > Privacidade e Segurança > Arquivos e Pastas (Files & Folders), then try again"
+            )
+        return f"no permission to read {p}"
+
     # --- read -------------------------------------------------------------
 
     def read(self, raw: str, pages: str | None = None) -> dict:
@@ -214,6 +237,11 @@ class Files:
         p = self.inside(raw)
         if not p.is_file():
             raise ValueError(f"{p} is not a file")
+        try:
+            with open(p, "rb"):
+                pass
+        except PermissionError:
+            raise ValueError(self._denied(p)) from None
         size = p.stat().st_size
         if size > MAX_READ_BYTES:
             raise ValueError(f"{p.name} is {size >> 20} MB: too big to read (limit {MAX_READ_BYTES >> 20} MB)")
@@ -235,6 +263,11 @@ class Files:
 
     def _pdf_text(self, p: Path, pages: str | None) -> str | None:
         first, last = _page_range(pages)
+        if self.pdf_client:
+            argv = [self.pdf_client, "--pdf-text", str(p), str(first), str(last)]
+            done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+            if done.returncode == 0 and done.stdout.strip():
+                return done.stdout.decode("utf-8", "replace")
         tool = self.which("pdftotext")
         if tool:
             argv = [tool, "-layout", "-enc", "UTF-8", "-f", str(first), "-l", str(last), str(p), "-"]
@@ -375,6 +408,13 @@ class Files:
         p = self.inside(target)
         if not p.exists():
             raise ValueError(f"{p} does not exist")
+        if (
+            self.platform == "darwin"
+            and p.is_dir()
+            and any(Path(part).suffix.lower() in RUNS_CODE for part in p.relative_to(self.home.resolve()).parts)
+        ):
+            # An .app is a folder, and opening it runs it.
+            raise ValueError(f"{p.name} is a program: Freefall does not run programs")
         if p.is_file():
             ext = p.suffix.lower()
             if ext in RUNS_CODE:
@@ -387,6 +427,8 @@ class Files:
     def _launch(self, what: str) -> None:
         if self.platform == "win32":
             argv = ["explorer.exe", what]
+        elif self.platform == "darwin":
+            argv = ["/usr/bin/open", what]
         elif self.which("xdg-open"):
             argv = ["xdg-open", what]
         elif self.which("gio"):

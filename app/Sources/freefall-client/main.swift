@@ -16,6 +16,7 @@ import FreefallCore
 //   freefall-client overlay-demo [--seconds N] [--state all|...]      show the overlay states
 //   freefall-client draw-shots --fixture PNG [--fixture-dark PNG] --out DIR   render every drawing offscreen
 //   freefall-client doctor                                            permissions and displays
+//   freefall-client --stay|--list-windows|--dialog|--doctor|--pdf-text ... | bar | marks | selfcheck   (Desktop.swift: Claude Desktop extension)
 //   freefall-client update check|install|brain|rollback --app APP [--profile DIR] [--python PY]   built-in updates, no UI
 
 struct Args {
@@ -71,6 +72,8 @@ usage: freefall-client <command> [options]
 """
 
 var argv = Array(CommandLine.arguments.dropFirst())
+// Freefall for Claude Desktop runs this program as its Mac client.
+if Desktop.handles(argv) { Desktop.run(argv) }
 guard let sub = argv.first else {
     print(usage)
     exit(2)

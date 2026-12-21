@@ -77,6 +77,16 @@ _LINUX = """- To open an app, prefer freefall_target with its name: it opens the
 - Chromium and Electron apps (Chrome, VS Code, Slack) may list few elements: in Chrome, freefall_open and the keyboard (ctrl+l for the address bar, ctrl+t, ctrl+w, ctrl+f) work better than clicking.
 - Paths look like /home/user/Documentos/file.txt; ~ is the home folder. Folder names follow the system language (Downloads may be "Transferências" or "Downloads"): freefall_files knows which."""
 
+_MAC = """- To open an app, prefer freefall_target with its name: it opens the app for you, and brings its window back if it was minimized or closed. Names of a kind of app work too: "bloco de notas" or "editor de texto" finds TextEdit, "explorador" or "arquivos" the Finder, "navegador" the browser, "calculadora", "terminal", "ajustes".
+- This is a Mac: shortcuts use cmd, not ctrl (cmd+c, cmd+v, cmd+s, cmd+n, cmd+w, cmd+q, cmd+f, cmd+z). option is the alt key. In drive, cmd+space opens Spotlight: type an app's or a file's name and press return. cmd+tab switches apps.
+- The menus of the front app are in the bar at the top of the screen, never inside its window; its red, yellow and green window buttons are at the top left. The Dock is usually at the bottom.
+- In background everything works inside the one app without moving the user's mouse: press #N, type #N "text", and also clicks by coordinates and shortcuts such as cmd+s. System shortcuts (cmd+space, cmd+tab, screenshots) need drive.
+- TextEdit and other document apps may open with a file chooser instead of a blank page: press cmd+n for a new document.
+- Closing a window (cmd+w) does not quit the app; cmd+q quits it.
+- In drive, Claude Desktop's own window may cover other apps: look before clicking near the edges.
+- macOS asks the user the first time for the permissions Acessibilidade (Accessibility) and Gravação de Tela (Screen Recording), and before Claude reads Downloads, Desktop or Documents. Only the user can answer those. If a tool says a permission is missing, pass on its "What to do" steps and wait. After turning on Screen Recording, Claude must be closed with cmd+Q and opened again.
+- Paths look like /Users/name/Documents/file.txt; ~ is the home folder. On disk the folders have English names (Documents, Desktop, Movies) even when the Finder shows them translated: freefall_files knows which. ~/Library is not reachable, except the user's iCloud Drive."""
+
 
 def instructions(platform: str = sys.platform) -> str:
     if platform == "linux":
@@ -85,6 +95,16 @@ def instructions(platform: str = sys.platform) -> str:
             example_app="xed",
             taskbar="panel",
             system_lines=_LINUX,
+        )
+    if platform == "darwin":
+        head = _HEAD.replace(
+            "(press ctrl+s, press return, press alt+tab)", "(press cmd+s, press return, press cmd+tab)"
+        )
+        return head.format(
+            system="Mac",
+            example_app="TextEdit",
+            taskbar="Dock",
+            system_lines=_MAC,
         )
     return _HEAD.format(
         system="Windows",

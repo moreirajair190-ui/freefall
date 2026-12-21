@@ -1,8 +1,8 @@
 // Freefall para Claude: inicia `freefall desktop` (servidor MCP, cérebro sem
 // modelo e o cliente do sistema) com o Python que vem dentro da extensão
 // (runtime/brain/python). stdin e stdout são o canal MCP e passam direto;
-// stderr e os registros vão para %LOCALAPPDATA%\FreefallClaude (Windows) ou
-// ~/.local/state/FreefallClaude (Linux).
+// stderr e os registros vão para %LOCALAPPDATA%\FreefallClaude (Windows),
+// ~/Library/Logs/FreefallClaude (macOS) ou ~/.local/state/FreefallClaude (Linux).
 // As chaves da extensão chegam no ambiente (FREEFALL_DESKTOP_*), postas pelo
 // Claude Desktop a partir das configurações que só o usuário muda.
 "use strict";
@@ -12,10 +12,13 @@ const path = require("path");
 const os = require("os");
 
 const windows = process.platform === "win32";
+const mac = process.platform === "darwin";
 const stateHome = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
 const logDir = windows
   ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), "FreefallClaude")
-  : path.join(stateHome, "FreefallClaude");
+  : mac
+    ? path.join(os.homedir(), "Library", "Logs", "FreefallClaude")
+    : path.join(stateHome, "FreefallClaude");
 try { fs.mkdirSync(logDir, { recursive: true }); } catch (_) {}
 const logFile = path.join(logDir, "server.log");
 const log = (msg) => { try { fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${msg}\n`); } catch (_) {} };
@@ -23,8 +26,9 @@ const log = (msg) => { try { fs.appendFileSync(logFile, `[${new Date().toISOStri
 const root = path.resolve(__dirname, "..", "runtime");
 const python = windows
   ? path.join(root, "brain", "python", "python.exe")
-  : path.join(root, "brain", "python", "bin", "python3");
-const client = path.join(root, "bin", windows ? "freefall-windows.exe" : "freefall-linux");
+  // No macOS vão dois Pythons, um para cada tipo de processador.
+  : path.join(root, "brain", mac ? `python-${process.arch}` : "python", "bin", "python3");
+const client = path.join(root, "bin", windows ? "freefall-windows.exe" : mac ? "freefall-mac" : "freefall-linux");
 for (const f of [python, client]) {
   if (!fs.existsSync(f)) {
     log(`arquivo não encontrado: ${f}`);
@@ -32,9 +36,9 @@ for (const f of [python, client]) {
     process.exit(1);
   }
 }
-// Um .mcpb aberto no Linux pode perder o bit de execução.
+// Um .mcpb aberto no Linux ou no macOS pode perder o bit de execução.
 if (!windows) {
-  for (const f of [python, client]) {
+  for (const f of [python, client, path.join(root, "bin", "freefall-fixture")]) {
     try { fs.chmodSync(f, 0o755); } catch (_) {}
   }
 }
@@ -171,7 +175,7 @@ function completeSession(env) {
 }
 
 const env = { ...process.env };
-if (!windows) {
+if (!windows && !mac) {
   try {
     const changed = completeSession(env);
     if (changed.length) log(`sessão gráfica completada: ${changed.join(" | ")}`);

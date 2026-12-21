@@ -59,8 +59,8 @@ class Scope:
 
 async def ask_with_client_dialog(client: list[str], question: str) -> bool:
     """The client's native Yes/No dialog (`--dialog TEXT`, exit 0 for Yes).
-    Off Windows and Linux, or if the dialog cannot run: no."""
-    if sys.platform not in ("win32", "linux"):
+    If the dialog cannot run: no."""
+    if sys.platform not in ("win32", "linux", "darwin"):
         return False
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -190,10 +190,11 @@ class Supervisor:
         return None
 
     async def doctor(self) -> dict | None:
-        """What the client's `--doctor` says about this session (Linux): the
-        display server, X11 and the accessibility bus. None where the client
+        """What the client's `--doctor` says about this session: the display
+        server, X11 and the accessibility bus (Linux), or the permissions
+        the user gave (macOS). None where the client
         has no such helper."""
-        if sys.platform != "linux" or self.fake:
+        if sys.platform not in ("linux", "darwin") or self.fake:
             return None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -292,7 +293,10 @@ class Supervisor:
         if proc.returncode is None:
             # Connected late or never: do not leave it behind.
             await self._stop_locked()
-            self.last_error = f"the client did not send a screen within {self.start_timeout:.0f} s"
+            detail = next((e for e in reversed(self.errors) if e.startswith("error:")), "")
+            self.last_error = f"the client did not send a screen within {self.start_timeout:.0f} s" + (
+                f": {detail.removeprefix('error:').strip()}" if detail else ""
+            )
         else:
             await asyncio.gather(*self._readers, return_exceptions=True)
             self.last_error = self._exit_reason(proc.returncode)
@@ -374,6 +378,8 @@ def client_name(platform: str | None = None) -> str:
         return "freefall-windows.exe"
     if platform == "linux":
         return "freefall-linux"
+    if platform == "darwin":
+        return "freefall-mac"
     return "freefall-windows"
 
 
@@ -387,7 +393,7 @@ def client_path(explicit: str | None = None) -> list[str]:
         # Windows: runtime/brain/python/python.exe -> runtime/bin/freefall-windows.exe
         # (the layout build-mcpb.ps1 makes); runtime/python/ as a fallback.
         # Linux: runtime/brain/python/bin/python3 -> runtime/bin/freefall-linux
-        # (build-mcpb.sh).
+        # (build-mcpb.sh); macOS: runtime/brain/python-arm64/bin/python3 -> runtime/bin/freefall-mac.
         candidates = [
             os.path.join(here, "..", "..", "bin", name),
             os.path.join(here, "..", "bin", name),
